@@ -299,6 +299,9 @@ async def test_native_search_claim_precedes_legacy_plugin_dispatch() -> None:
 
     plugin = SemanticRouterPlugin.__new__(SemanticRouterPlugin)
     plugin.enabled = True
+    plugin.router_execution_takeover_enabled = True
+    plugin.router_direct_send_enabled = True
+    plugin.router_native_search_claim_enabled = True
     plugin.control_plane = SimpleNamespace(apply_route=apply_route)
     plugin._native_search_anysearch_fallback = _one_anysearch_result
     plugin._execute_claimed_native_search = AsyncMock()

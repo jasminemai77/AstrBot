@@ -1948,6 +1948,9 @@ class AgentControlPlane:
             self.default_role = ROLE_GUEST
         self.enforce = bool(config.get("control_plane_enabled", True))
         self.shadow_mode = bool(config.get("control_plane_shadow_mode", True))
+        self.router_execution_takeover_enabled = bool(
+            config.get("router_execution_takeover_enabled", False)
+        )
         max_concurrency = max(
             2, int(config.get("control_plane_max_concurrency", 4) or 4)
         )
@@ -4378,6 +4381,8 @@ class AgentControlPlane:
         plan = self.build_route_plan(event, text)
         if plan is None:
             return None
+        if not self.router_execution_takeover_enabled:
+            return self._attach_metadata_route(event, plan)
         logger.info(
             "MODEL_TIER_BINDING_APPLIED selected_tier=%s route_kind=%s provider_id_hash=%s auto_escalation=false",
             plan.model_tier,
@@ -4693,6 +4698,51 @@ class AgentControlPlane:
         event.set_extra("agent_control_output_chars", plan.output_chars)
         event.set_extra("agent_control_principal", plan.principal.principal_id)
         audit_decision(event.unified_msg_origin, plan, **audit_kwargs)
+        return plan
+
+    def _attach_metadata_route(
+        self, event: AstrMessageEvent, plan: RoutePlan
+    ) -> RoutePlan:
+        """Attach non-executable B1 Router metadata to an ordinary event.
+
+        Args:
+            event: Event receiving descriptive route metadata.
+            plan: Router classification result.
+
+        Returns:
+            The unchanged route classification.
+        """
+
+        # B1 deliberately exposes only descriptive routing data. It must not
+        # create RouteExecutionPlan state, lock a Provider, require a tool,
+        # reserve delivery, or control an ordinary event terminal state.
+        event.set_extra("semantic_router_route_plan", plan)
+        event.set_extra(
+            "semantic_router_metadata",
+            {
+                "intent_id": plan.intent.intent_id if plan.intent else "",
+                "route_kind": plan.route_kind,
+                "preferred_tier": plan.model_tier,
+                "preferred_provider_id": plan.provider_id,
+                "capability_candidates": list(plan.allowed_tools),
+                "selected_capability": plan.selected_tool,
+                "search_required": plan.route_kind == "NATIVE_SEARCH",
+                "native_search_veto": bool(
+                    plan.intent and plan.intent.native_search_vetoed
+                ),
+                "risk_level": plan.semantic_confidence,
+            },
+        )
+        trace_id = str(event.get_extra("agent_trace_id") or "")
+        if not trace_id:
+            trace_id = f"trace-{uuid.uuid4().hex}"
+            event.set_extra("agent_trace_id", trace_id)
+        event.set_extra("semantic_router_trace_id", trace_id)
+        self.store.audit_decision(
+            event.unified_msg_origin,
+            plan,
+            trace_id=trace_id,
+        )
         return plan
 
     async def acquire_route(self, event: AstrMessageEvent) -> bool:

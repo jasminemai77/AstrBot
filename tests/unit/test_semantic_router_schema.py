@@ -15,5 +15,8 @@ def test_semantic_router_schema_builds_default_config() -> None:
     defaults = AstrBotConfig._config_schema_to_default_config(object(), schema)
     assert defaults["custom_intent_routes"] == []
     assert defaults["control_plane_enabled"] is True
+    assert defaults["router_execution_takeover_enabled"] is False
+    assert defaults["router_direct_send_enabled"] is False
+    assert defaults["router_native_search_claim_enabled"] is False
     assert defaults["semantic_planner_enabled"] is True
     assert defaults["context_on_wake_required"] is True

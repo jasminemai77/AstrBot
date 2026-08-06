@@ -9,6 +9,21 @@
     "type": "bool",
     "default": true
   },
+  "router_execution_takeover_enabled": {
+    "description": "Allow Semantic Router to execute ordinary requests. Keep disabled so AstrBot owns ordinary execution.",
+    "type": "bool",
+    "default": false
+  },
+  "router_direct_send_enabled": {
+    "description": "Allow Router-owned direct visible sends. Keep disabled for ordinary reply delivery.",
+    "type": "bool",
+    "default": false
+  },
+  "router_native_search_claim_enabled": {
+    "description": "Allow the isolated Canary Native Search claim path. Keep disabled until its native reattachment sprint.",
+    "type": "bool",
+    "default": false
+  },
   "internal_canary_enabled": {
     "description": "Enable request-scoped provider canary routing for exactly one configured internal account.",
     "type": "bool",

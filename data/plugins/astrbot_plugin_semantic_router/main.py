@@ -837,6 +837,17 @@ class SemanticRouterPlugin(Star):
         super().__init__(context)
         self.config = config or {}
         self.enabled = bool(self.config.get("enabled", True))
+        # These switches are deliberately independent from shadow mode. Shadow
+        # mode historically still committed executable RouteExecutionPlan state.
+        self.router_execution_takeover_enabled = bool(
+            self.config.get("router_execution_takeover_enabled", False)
+        )
+        self.router_direct_send_enabled = bool(
+            self.config.get("router_direct_send_enabled", False)
+        )
+        self.router_native_search_claim_enabled = bool(
+            self.config.get("router_native_search_claim_enabled", False)
+        )
         self.music_enabled = bool(self.config.get("music_enabled", True))
         self.capability_routing_enabled = bool(
             self.config.get("capability_routing_enabled", True)
@@ -2032,7 +2043,13 @@ class SemanticRouterPlugin(Star):
         Args:
             event: Current adapter message event.
         """
-        if not self.enabled or not event.is_private_chat():
+        if (
+            not self.enabled
+            or not getattr(self, "router_execution_takeover_enabled", False)
+            or not getattr(self, "router_direct_send_enabled", False)
+            or not getattr(self, "router_native_search_claim_enabled", False)
+            or not event.is_private_chat()
+        ):
             return
         text = TEST_MARKER_PREFIX_PATTERN.sub(
             "", (event.message_str or "").strip()
@@ -2894,7 +2911,11 @@ class SemanticRouterPlugin(Star):
                     "[semantic_router] failed to materialize early context snapshot",
                     exc_info=True,
                 )
-        if scope_allowed and missing_recent_image_reference:
+        if (
+            getattr(self, "router_execution_takeover_enabled", False)
+            and scope_allowed
+            and missing_recent_image_reference
+        ):
             event.should_call_llm(False)
             event.stop_event()
             yield event.plain_result(
@@ -2905,7 +2926,11 @@ class SemanticRouterPlugin(Star):
         if mutation_signal:
             event.set_extra("mutation_signal_present", True)
             event.set_extra("mutation_success_reply_allowed", False)
-        if mutation_signal and not scope_allowed:
+        if (
+            getattr(self, "router_execution_takeover_enabled", False)
+            and mutation_signal
+            and not scope_allowed
+        ):
             event.should_call_llm(False)
             event.stop_event()
             yield event.plain_result(
@@ -2914,7 +2939,7 @@ class SemanticRouterPlugin(Star):
             return
         if scope_allowed and is_memory_related(text):
             rule_memory_intent = classify_explicit_memory(text)
-            if (
+            if getattr(self, "router_execution_takeover_enabled", False) and (
                 rule_memory_intent.intent in {MemoryIntent.NONE, MemoryIntent.AMBIGUOUS}
                 and rule_memory_intent.modality is Modality.ASSERTED
             ):
@@ -2965,7 +2990,7 @@ class SemanticRouterPlugin(Star):
         if scope_allowed:
             self._mark_conversation_addressed(event, scope_reason)
             normalized = self._normalize_text(text)
-            if any(
+            if getattr(self, "router_execution_takeover_enabled", False) and any(
                 phrase in normalized
                 for phrase in ("功能菜单", "功能列表", "你会什么", "你能做什么")
             ):
@@ -2992,7 +3017,8 @@ class SemanticRouterPlugin(Star):
                     )
         semantic_plan = None
         if (
-            scope_allowed
+            getattr(self, "router_execution_takeover_enabled", False)
+            and scope_allowed
             and not has_image
             and self._should_plan_semantic_intent(event, text)
         ):
@@ -3124,6 +3150,8 @@ class SemanticRouterPlugin(Star):
                     plan.allowed_tools,
                     plan.tool_required,
                 )
+                if not getattr(self, "router_execution_takeover_enabled", False):
+                    return
                 if plan.route_kind == "MIXED_ROUTE_UNSUPPORTED":
                     event.set_extra("mixed_intent_detected", True)
                     event.set_extra("subtask_execution_count", 0)
@@ -3173,7 +3201,11 @@ class SemanticRouterPlugin(Star):
                     event.set_extra("quote_reply_allowed", False)
                     event.set_extra("tool_allowed", False)
                     logger.info("canary_exact_reply_contract_attached=true")
-                if event.get_extra("internal_canary_native_search_active", False):
+                if (
+                    getattr(self, "router_direct_send_enabled", False)
+                    and getattr(self, "router_native_search_claim_enabled", False)
+                    and event.get_extra("internal_canary_native_search_active", False)
+                ):
                     await self._claim_internal_native_search(event, text)
                     return
                 if plan.route_kind == "CAPABILITY_QUERY":
@@ -3667,6 +3699,8 @@ class SemanticRouterPlugin(Star):
         """
 
         del req
+        if not getattr(self, "router_execution_takeover_enabled", False):
+            return
         admitted = await self.control_plane.acquire_route(event)
         if not admitted:
             should_call_llm = getattr(event, "should_call_llm", None)
