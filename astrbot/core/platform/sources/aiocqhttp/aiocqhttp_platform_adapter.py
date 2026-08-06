@@ -38,7 +38,9 @@ from astrbot.core.operations.global_outbound_deny import (
 from astrbot.core.platform.astr_message_event import (
     MessageSesion,
     get_agent_outbound_audit_hashes,
+    is_ordinary_native_reply_outbound,
     is_system_notification_outbound,
+    system_notification_outbound_scope,
 )
 
 from ...register import register_platform_adapter
@@ -101,11 +103,19 @@ class _GuardedReverseWebsocket:
                     frame = None
                 if isinstance(frame, dict) and isinstance(frame.get("action"), str):
                     action = frame["action"]
-            category = policy.authorize(
-                action, params=frame.get("params") if isinstance(frame, dict) else {}
+            category = policy.classify(action)
+            ordinary_reply = (
+                category is OneBotActionCategory.USER_VISIBLE
+                and is_ordinary_native_reply_outbound()
             )
+            if not ordinary_reply:
+                category = policy.authorize(
+                    action,
+                    params=frame.get("params") if isinstance(frame, dict) else {},
+                )
             event_hash, bundle_hash = get_agent_outbound_audit_hashes()
-            _reject_unbound_user_visible_action(category, event_hash, bundle_hash)
+            if not ordinary_reply:
+                _reject_unbound_user_visible_action(category, event_hash, bundle_hash)
             policy.record_network_send_call(category)
             is_platform_send = category is OneBotActionCategory.USER_VISIBLE
             if is_platform_send:
@@ -313,9 +323,16 @@ class AiocqhttpAdapter(Platform):
         Raises:
             GlobalOutboundDeniedError: When global denial blocks a side effect.
         """
-        category = self.global_outbound_deny_policy.authorize(action, params=params)
+        category = self.global_outbound_deny_policy.classify(action)
+        ordinary_reply = (
+            category is OneBotActionCategory.USER_VISIBLE
+            and is_ordinary_native_reply_outbound()
+        )
+        if not ordinary_reply:
+            category = self.global_outbound_deny_policy.authorize(action, params=params)
         event_hash, bundle_hash = get_agent_outbound_audit_hashes()
-        _reject_unbound_user_visible_action(category, event_hash, bundle_hash)
+        if not ordinary_reply:
+            _reject_unbound_user_visible_action(category, event_hash, bundle_hash)
         self.global_outbound_deny_policy.record_network_send_call(category)
         is_platform_send = category is OneBotActionCategory.USER_VISIBLE
         if is_platform_send:
@@ -383,9 +400,16 @@ class AiocqhttpAdapter(Platform):
 
         if _global_outbound_action_checked.get():
             return await raw_call_action(action, **params)
-        category = self.global_outbound_deny_policy.authorize(action, params=params)
+        category = self.global_outbound_deny_policy.classify(action)
+        ordinary_reply = (
+            category is OneBotActionCategory.USER_VISIBLE
+            and is_ordinary_native_reply_outbound()
+        )
+        if not ordinary_reply:
+            category = self.global_outbound_deny_policy.authorize(action, params=params)
         event_hash, bundle_hash = get_agent_outbound_audit_hashes()
-        _reject_unbound_user_visible_action(category, event_hash, bundle_hash)
+        if not ordinary_reply:
+            _reject_unbound_user_visible_action(category, event_hash, bundle_hash)
         self.global_outbound_deny_policy.record_network_send_call(category)
         is_platform_send = category is OneBotActionCategory.USER_VISIBLE
         if is_platform_send:
@@ -485,20 +509,21 @@ class AiocqhttpAdapter(Platform):
             if not owns_event:
                 return False
             try:
-                if event.get("message_type") == "group":
-                    await self._bot.send_group_msg(
-                        group_id=int(event["group_id"]),
-                        message=[
-                            {"type": "text", "data": {"text": GATE_B_FIXED_REPLY}}
-                        ],
-                    )
-                else:
-                    await self._bot.send_private_msg(
-                        user_id=int(event["user_id"]),
-                        message=[
-                            {"type": "text", "data": {"text": GATE_B_FIXED_REPLY}}
-                        ],
-                    )
+                with system_notification_outbound_scope():
+                    if event.get("message_type") == "group":
+                        await self._bot.send_group_msg(
+                            group_id=int(event["group_id"]),
+                            message=[
+                                {"type": "text", "data": {"text": GATE_B_FIXED_REPLY}}
+                            ],
+                        )
+                    else:
+                        await self._bot.send_private_msg(
+                            user_id=int(event["user_id"]),
+                            message=[
+                                {"type": "text", "data": {"text": GATE_B_FIXED_REPLY}}
+                            ],
+                        )
             except BaseException:
                 logger.warning("gate_b_lite_one_shot=FAILED_NO_RETRY")
             else:

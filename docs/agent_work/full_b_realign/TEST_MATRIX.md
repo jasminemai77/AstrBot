@@ -22,5 +22,9 @@
 | B2.2 semantic metadata isolation | `tests/unit/test_b2_response_authority_baseline.py::test_semantic_metadata_does_not_block_ordinary_response` | PASS (metadata neither blocks nor authorizes the native send) |
 | B2.2 segmented reply isolation | `tests/unit/test_b2_response_authority_baseline.py::test_route_plan_no_longer_disables_segmented_replies` | PASS (Plan does not alter native segmentation decision) |
 | B2.2 background notification | `tests/unit/test_semantic_router_capabilities.py::test_background_job_notification_remains_separate_from_ordinary_reply` | PASS (real completion callback sends once; `direct_sent` does not send a second notification) |
+| B2.3 ordinary real adapter chain | `tests/unit/test_b2_outbound_guard_isolation.py::test_ordinary_result_reaches_adapter_without_bundle_claim_or_permit` | PASS (one real adapter boundary call, no bundle claim) |
+| B2.3 global deny isolation | `tests/unit/test_b2_outbound_guard_isolation.py::test_ordinary_current_event_isolated_from_global_deny_policy` | PASS (ordinary current event only) |
+| B2.3 direct-send protection | `tests/unit/test_b2_outbound_guard_isolation.py::test_unbound_direct_adapter_send_remains_denied_before_sdk_call` | PASS |
+| B2.3 failure propagation | `tests/unit/test_b2_outbound_guard_isolation.py::test_adapter_failure_is_not_recorded_as_a_successful_event_send` | PASS |
 
 No runtime launch, live outbound, or Canary is permitted for B0/B1/B2.1 validation.

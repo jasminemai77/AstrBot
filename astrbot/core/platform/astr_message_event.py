@@ -78,6 +78,9 @@ _AGENT_OUTBOUND_AUDIT_SCOPE: contextvars.ContextVar[tuple[str, str] | None] = (
 _SYSTEM_NOTIFICATION_OUTBOUND_SCOPE: contextvars.ContextVar[bool] = (
     contextvars.ContextVar("system_notification_outbound_scope", default=False)
 )
+_ORDINARY_NATIVE_REPLY_OUTBOUND_SCOPE: contextvars.ContextVar[bool] = (
+    contextvars.ContextVar("ordinary_native_reply_outbound_scope", default=False)
+)
 
 
 def get_agent_outbound_audit_hashes() -> tuple[str, str]:
@@ -99,6 +102,31 @@ def is_system_notification_outbound() -> bool:
     """
 
     return _SYSTEM_NOTIFICATION_OUTBOUND_SCOPE.get()
+
+
+def is_ordinary_native_reply_outbound() -> bool:
+    """Return whether the current task is sending the active ordinary reply.
+
+    Returns:
+        Whether the private RespondStage ordinary-reply marker is active.
+    """
+
+    return _ORDINARY_NATIVE_REPLY_OUTBOUND_SCOPE.get()
+
+
+@contextmanager
+def ordinary_native_reply_outbound_scope():
+    """Mark one task-local native ordinary reply send.
+
+    Yields:
+        None while the current RespondStage send is active.
+    """
+
+    token = _ORDINARY_NATIVE_REPLY_OUTBOUND_SCOPE.set(True)
+    try:
+        yield
+    finally:
+        _ORDINARY_NATIVE_REPLY_OUTBOUND_SCOPE.reset(token)
 
 
 @contextmanager

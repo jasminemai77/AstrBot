@@ -21,7 +21,10 @@ from astrbot.core.agent.terminal_delivery import execute_terminal_delivery
 from astrbot.core.message.components import BaseMessageComponent, ComponentType
 from astrbot.core.message.message_event_result import MessageChain, ResultContentType
 from astrbot.core.operations.native_search_trace import native_search_trace
-from astrbot.core.platform.astr_message_event import AstrMessageEvent
+from astrbot.core.platform.astr_message_event import (
+    AstrMessageEvent,
+    ordinary_native_reply_outbound_scope,
+)
 from astrbot.core.star.star_handler import EventType
 from astrbot.core.utils.path_util import path_Mapping
 
@@ -160,14 +163,6 @@ class RespondStage(Stage):
                 return
             chain = MessageChain().message(expected_text)
             event.set_extra("exact_reply_terminal_transform", "SINGLE_PLAIN")
-        claim_response_bundle = getattr(event, "claim_visible_response_bundle", None)
-        if callable(claim_response_bundle):
-            if not claim_response_bundle():
-                logger.warning(
-                    "Suppressed a second visible response bundle for the current event."
-                )
-                return
-            event.set_extra("agent_response_bundle_claimed", True)
         request = event.build_terminal_delivery_request(chain)
         # An Agent ClaimContext accompanies ordinary Runner output as evidence
         # metadata.  It is not itself an authorization to divert a normal
@@ -195,7 +190,8 @@ class RespondStage(Stage):
                 visible_send_count_before=0,
             )
             try:
-                await event.send(chain)
+                with ordinary_native_reply_outbound_scope():
+                    await event.send(chain)
             except Exception as exc:  # noqa: BLE001
                 native_search_trace(
                     "NATIVE_REPLY_SEND_END",

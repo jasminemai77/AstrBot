@@ -8,7 +8,7 @@
 | Baseline commit | `4ef16e28650425d7ae78d9ec59a2ed2f181a8b99` |
 | Rollback tag | `rollback/pre-full-b-4ef16e2` |
 | Working tree at B0 entry | Clean (tracked files) |
-| Current implementation state | B1 committed as `ba29aff6c5eb3808e52a3e4353a4ce96e1c64665`; B2.1 committed as `5f6e14a36efdd400041d9106abf30f845c06736c`; B2.2 is ready for its independent commit |
+| Current implementation state | B1 committed as `ba29aff6c5eb3808e52a3e4353a4ce96e1c64665`; B2.1 committed as `5f6e14a36efdd400041d9106abf30f845c06736c`; B2.2 committed as `fd00567602179be93bd3648defd3a90c0ca9eccc`; B2.3 is the current uncommitted slice |
 
 ## Sanitized operational manifest
 
@@ -89,4 +89,19 @@ tokens, endpoints, proxy settings, account identifiers, and raw configuration va
   B2.4. A full capability test-file run has two unrelated pre-existing failures
   (fixture missing `register_capability_discovery_tools`; stale `fast` route
   expectation) and is not used as passing evidence.
-- Next state: STOPPED pending explicit human approval for B2.3.
+- Next state: B2.3 complete after its independent commit; STOPPED pending explicit human approval for B2.4.
+
+## B2.3 acceptance status
+
+- Ordinary RespondStage replies no longer claim or require a response bundle.
+- A private task-local marker is active only around the current ordinary
+  `event.send()` call. The aiocqhttp final boundaries bypass global deny and
+  unbound-bundle rejection only for classified `USER_VISIBLE` actions under
+  that marker.
+- Direct unbound sends, UNKNOWN actions, proactive sends, background sends,
+  and Canary remain protected; Canary fixed delivery uses its explicit system
+  notification scope.
+- Validation: B2.3 focused suite 4 passed; B2.1/B2.2 plus guard/native suites
+  52 passed; B1 exact suite 42 passed. One existing deprecation warning remains.
+- No runtime, live outbound, Canary run, or remote push was performed.
+- Independent review: pending final read-only report.

@@ -48,11 +48,14 @@ Historical TODOs under `unified_semantic_routing_overhaul/` and
 - [x] Complete independent pre-commit review (`ACCEPT_WITH_RISK`).
 - [x] Commit B2.2 separately; the exact SHA is reported with this verified slice.
 
-## Awaiting human approval: B2.3
+## Current sprint: B2.3
 
-- [ ] Isolate ordinary RespondStage replies from response-bundle and outbound
+- [x] Isolate ordinary RespondStage replies from response-bundle and outbound
   guard prerequisites without weakening special-path protections.
-- [ ] Do not begin B2.3 until B2.2 is reviewed and explicitly approved.
+- [x] Verify real Event/Adapter boundary, direct-send denial, global-deny
+  isolation, and SDK failure propagation.
+- [x] Complete independent pre-commit review and commit this slice separately.
+- [ ] B2.4 remains pending explicit approval; do not begin it automatically.
 
 ## Explicitly out of scope for this round
 
