@@ -20,7 +20,7 @@ Historical TODOs under `unified_semantic_routing_overhaul/` and
 - [x] Perform an independent ordinary/special-path classification review.
 - [x] Commit B1 separately (`ba29aff6c5eb3808e52a3e4353a4ce96e1c64665`).
 
-## Current sprint: B2.1 — reply-authority scan and test baseline
+## Completed sprint: B2.1 — reply-authority scan and test baseline
 
 - [x] Audit ordinary reply authority and classify Router, mailbox, notification,
   proactive, and Canary paths without modifying production logic.
@@ -34,10 +34,25 @@ Historical TODOs under `unified_semantic_routing_overhaul/` and
   enforcement coverage.
 - [x] Commit B2.1 separately; the exact SHA is reported with this verified slice.
 
-## Awaiting human approval: B2.2
+## Current sprint: B2.2 — remove route lifecycle from ordinary respond path
 
-- [ ] Remove `RespondStage` ordinary-reply dependence on Route Plan lifecycle.
-- [ ] Do not begin B2.2 until B2.1 is reviewed and explicitly approved.
+- [x] Remove `RespondStage` ordinary-reply reads of Route Plan lifecycle and
+  Route Execution Outcome.
+- [x] Remove ordinary-path route delivery reservation, commit, route terminal,
+  and `stop_event()` behavior.
+- [x] Remove Route Plan influence on native segmentation decisions.
+- [x] Verify COMMITTED and CONSUMED historical Plans both use one native send,
+  with zero route reservation, commit, terminal, or stop operations.
+- [x] Verify semantic metadata, duplicate-result protection, commands, mailbox,
+  background notification, Canary, and native single-delivery protections.
+- [x] Complete independent pre-commit review (`ACCEPT_WITH_RISK`).
+- [x] Commit B2.2 separately; the exact SHA is reported with this verified slice.
+
+## Awaiting human approval: B2.3
+
+- [ ] Isolate ordinary RespondStage replies from response-bundle and outbound
+  guard prerequisites without weakening special-path protections.
+- [ ] Do not begin B2.3 until B2.2 is reviewed and explicitly approved.
 
 ## Explicitly out of scope for this round
 

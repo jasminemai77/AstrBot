@@ -8,7 +8,7 @@
 | Baseline commit | `4ef16e28650425d7ae78d9ec59a2ed2f181a8b99` |
 | Rollback tag | `rollback/pre-full-b-4ef16e2` |
 | Working tree at B0 entry | Clean (tracked files) |
-| Current implementation state | B1 committed independently as `ba29aff6c5eb3808e52a3e4353a4ce96e1c64665`; B2.1 baseline is ready for its independent commit |
+| Current implementation state | B1 committed as `ba29aff6c5eb3808e52a3e4353a4ce96e1c64665`; B2.1 committed as `5f6e14a36efdd400041d9106abf30f845c06736c`; B2.2 is ready for its independent commit |
 
 ## Sanitized operational manifest
 
@@ -67,4 +67,26 @@ tokens, endpoints, proxy settings, account identifiers, and raw configuration va
 - Independent review: ACCEPT_WITH_RISK. The B2.1 event double exercises real
   RespondStage logic but not real AstrMessageEvent/adapter guard enforcement;
   that coverage is required in B2.3.
-- Next state: STOPPED pending explicit human approval for B2.2.
+- Next state: B2.2 approved and in progress.
+
+## B2.2 acceptance status
+
+- Scope: `RespondStage` ordinary reply authority only; no Provider, Runner,
+  tool, adapter, Route Plan type, or outbound-guard change.
+- Removed ordinary `RespondStage` imports and reads of Route Plan lifecycle and
+  Route Execution Outcome. COMMITTED and CONSUMED historical Plans now reach
+  one native send without route reservation, commit, route terminal, or event
+  stop behavior.
+- Route Plan metadata no longer disables native segmented-reply decisions.
+- Retained: native-search terminal suppression, response-bundle claim,
+  Canary SHADOW terminal path, delivery observations, duplicate hash protection,
+  streaming, command handling, mailbox cancellation, and proactive behavior.
+- Validation: B1 focused suite 42 passed / 1 existing deprecation warning;
+  B2.1/B2.2 plus native/background protections 11 passed / 1 existing
+  deprecation warning. No runtime, live outbound, Canary, or remote push.
+- Independent review: ACCEPT_WITH_RISK. Real Event/Adapter outbound guard
+  coverage is deferred to B2.3; full command-dispatch coverage is deferred to
+  B2.4. A full capability test-file run has two unrelated pre-existing failures
+  (fixture missing `register_capability_discovery_tools`; stale `fast` route
+  expectation) and is not used as passing evidence.
+- Next state: STOPPED pending explicit human approval for B2.3.

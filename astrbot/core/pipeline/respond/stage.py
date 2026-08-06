@@ -10,11 +10,6 @@ from astrbot.core.agent.claim_context import (
     CLAIM_CONTEXT_TRANSPORT_KEY,
     DeliverySurface,
 )
-from astrbot.core.agent.route_execution_outcome import get_route_execution_outcome
-from astrbot.core.agent.route_execution_plan import (
-    RoutePlanState,
-    get_route_execution_plan,
-)
 from astrbot.core.agent.stream_controller import StreamController, StreamSignal
 from astrbot.core.agent.stream_delivery import (
     cancel_stream,
@@ -142,17 +137,6 @@ class RespondStage(Stage):
             segment_count: Optional total segment count for the legacy path.
         """
 
-        route_plan, route_reason = get_route_execution_plan(event)
-        route_outcome = get_route_execution_outcome(event)
-        routed_delivery = route_plan is not None and route_plan.lifecycle_state is RoutePlanState.CONSUMED
-        if route_plan is not None and not routed_delivery:
-            logger.error("ROUTE_PLAN_DELIVERY_REJECTED reason=%s", route_reason or "ROUTE_PLAN_INVALID_STATE")
-            event.clear_result()
-            return
-        if routed_delivery and event.get_extra("delivery_committed", False):
-            native_search_trace("POST_TERMINAL_SEND_REJECTED", event, rejection_point="RESPOND_STAGE_ROUTED")
-            event.clear_result()
-            return
         native_control = event.get_extra("native_search_control", {})
         native_terminal_state = (
             native_control.get("state") if isinstance(native_control, dict) else None
@@ -199,13 +183,6 @@ class RespondStage(Stage):
                 result.status,
             )
             return
-        routed_reserved = False
-        if routed_delivery:
-            routed_reserved = event.reserve_visible_delivery()
-            if not routed_reserved:
-                native_search_trace("POST_TERMINAL_SEND_REJECTED", event, rejection_point="RESPOND_STAGE_RESERVE")
-                event.clear_result()
-                return
         with event.agent_delivery_scope(
             DeliverySurface.TERMINAL_RESPONSE,
             segment_index=segment_index,
@@ -231,22 +208,6 @@ class RespondStage(Stage):
                     exception_type=type(exc).__name__,
                 )
                 raise
-            if routed_delivery:
-                if not event.commit_visible_delivery():
-                    event.release_visible_delivery()
-                    raise RuntimeError("POST_TERMINAL_SECOND_SEND_COMMIT_REJECTED")
-                event.set_extra("route_delivery_committed", True)
-                if route_outcome is not None:
-                    event.set_extra("route_delivery_outcome_correlation", route_outcome.correlation_metadata())
-                event.set_extra("event_terminal_state", "COMPLETED")
-                event.stop_event()
-                native_search_trace(
-                    "EVENT_TERMINAL",
-                    event,
-                    terminal_state="COMPLETED",
-                    route_plan_id=route_plan.plan_id,
-                    delivery_committed=True,
-                )
             native_search_trace(
                 "NATIVE_REPLY_SEND_END",
                 event,
@@ -298,10 +259,6 @@ class RespondStage(Stage):
         """检查是否需要分段回复"""
         if not self.enable_seg:
             return False
-        routed_plan, _ = get_route_execution_plan(event)
-        if routed_plan is not None:
-            return False
-
         if (result := event.get_result()) is None:
             return False
         if self.only_llm_result and not result.is_model_result():

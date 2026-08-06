@@ -7,6 +7,7 @@ import pytest
 from astrbot.core.agent.route_execution_plan import (
     ROUTE_EXECUTION_PLAN_EXTRA_KEY,
     RouteExecutionPlan,
+    RoutePlanState,
 )
 from astrbot.core.message.components import Plain
 from astrbot.core.message.message_event_result import MessageChain, MessageEventResult
@@ -60,6 +61,11 @@ class _ResponseEvent:
         """Return a test sender identifier."""
 
         return "test-user"
+
+    def get_platform_name(self) -> str:
+        """Return a platform eligible for segmented replies."""
+
+        return "test"
 
     def _outline_chain(self, chain) -> str:
         """Render a deterministic chain outline for RespondStage."""
@@ -152,13 +158,15 @@ async def test_unplanned_event_result_uses_one_respond_stage_send(
     assert event.stop_calls == 0
     assert event.delivery_reservations == 0
     assert event.delivery_commits == 0
+    assert event.get_extra("route_delivery_committed") is None
+    assert event.get_extra("event_terminal_state") is None
 
 
 @pytest.mark.asyncio
-async def test_committed_route_plan_currently_blocks_ordinary_response(
+async def test_committed_route_plan_no_longer_blocks_ordinary_response(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Expose the B2.2 defect without hiding it behind an xfail marker."""
+    """Allow an ordinary result despite a historical committed Route Plan."""
 
     event = _ResponseEvent()
     event.set_result(MessageEventResult(chain=[Plain("answer")]))
@@ -177,8 +185,89 @@ async def test_committed_route_plan_currently_blocks_ordinary_response(
 
     await _stage().process(event)
 
-    assert event.send_calls == 0
-    assert event.result is None
+    assert event.send_calls == 1
+    assert event.stop_calls == 0
+    assert event.delivery_reservations == 0
+    assert event.delivery_commits == 0
+    assert event.get_extra("route_delivery_committed") is None
+    assert event.get_extra("event_terminal_state") is None
+
+
+@pytest.mark.asyncio
+async def test_semantic_metadata_does_not_block_ordinary_response(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Allow ordinary delivery when B1 semantic metadata is present."""
+
+    event = _ResponseEvent()
+    event.set_result(MessageEventResult(chain=[Plain("answer")]))
+    event.set_extra(
+        "semantic_router_metadata",
+        {
+            "intent_id": "intent",
+            "route_kind": "TEXT",
+            "preferred_tier": "STANDARD",
+        },
+    )
+    monkeypatch.setattr(respond_stage_module, "call_event_hook", _no_hook)
+
+    await _stage().process(event)
+
+    assert event.send_calls == 1
+    assert event.stop_calls == 0
+    assert event.delivery_reservations == 0
+    assert event.delivery_commits == 0
+
+
+@pytest.mark.asyncio
+async def test_consumed_route_plan_has_no_ordinary_delivery_authority(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Keep a consumed Plan from reserving, committing, or stopping a reply."""
+
+    event = _ResponseEvent()
+    event.set_result(MessageEventResult(chain=[Plain("answer")]))
+    event.set_extra(
+        ROUTE_EXECUTION_PLAN_EXTRA_KEY,
+        RouteExecutionPlan.create(
+            intent_id="intent",
+            route_kind="TEXT",
+            selected_tier="STANDARD",
+            selected_provider_id="provider",
+            provider_protocol="CONFIGURED",
+            execution_mode="PROVIDER_REPLY",
+        ).transition(RoutePlanState.CONSUMED),
+    )
+    monkeypatch.setattr(respond_stage_module, "call_event_hook", _no_hook)
+
+    await _stage().process(event)
+
+    assert event.send_calls == 1
+    assert event.stop_calls == 0
+    assert event.delivery_reservations == 0
+    assert event.delivery_commits == 0
+
+
+def test_route_plan_no_longer_disables_segmented_replies() -> None:
+    """Keep Route Plan metadata from changing native segmentation decisions."""
+
+    event = _ResponseEvent()
+    event.set_result(MessageEventResult(chain=[Plain("answer")]))
+    event.set_extra(
+        ROUTE_EXECUTION_PLAN_EXTRA_KEY,
+        RouteExecutionPlan.create(
+            intent_id="intent",
+            route_kind="TEXT",
+            selected_tier="STANDARD",
+            selected_provider_id="provider",
+            provider_protocol="CONFIGURED",
+            execution_mode="PROVIDER_REPLY",
+        ),
+    )
+    stage = _stage()
+    stage.enable_seg = True
+
+    assert stage.is_seg_reply_required(event) is True
 
 
 @pytest.mark.asyncio

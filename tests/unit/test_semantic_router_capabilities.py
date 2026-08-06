@@ -3,6 +3,8 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+import data.plugins.astrbot_plugin_semantic_router.main as semantic_router_module
+from astrbot.core.agent.tool import ToolOutcome
 from data.plugins.astrbot_plugin_semantic_router.control_plane import (
     AGENT_EXECUTION_POLICY_EXTRA_KEY,
     ROLE_OWNER,
@@ -23,6 +25,83 @@ def test_agent_job_control_tool_retains_owner_after_pydantic_init() -> None:
 
     assert tool.plugin is owner
     assert tool.operation == "agent_job_status"
+
+
+@pytest.mark.asyncio
+async def test_background_job_notification_remains_separate_from_ordinary_reply(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Exercise the real background completion notifier without an outbound send."""
+
+    callbacks = []
+
+    class Manager:
+        """Capture the real completion callback without scheduling a job."""
+
+        async def submit(self, **kwargs):
+            """Store the callback and return a minimal submission record."""
+
+            callbacks.append(kwargs["on_complete"])
+            return SimpleNamespace(
+                to_dict=lambda *, include_result: {"job_id": "job-1"}
+            )
+
+    sent = []
+    extras = {}
+    event = SimpleNamespace(
+        unified_msg_origin="test:private:1",
+        set_extra=lambda key, value: extras.__setitem__(key, value),
+        plain_result=lambda text: f"result:{text}",
+    )
+
+    async def send(result) -> None:
+        """Capture a completion notification at the event boundary."""
+
+        sent.append(result)
+
+    event.send = send
+    plugin = SemanticRouterPlugin.__new__(SemanticRouterPlugin)
+    plugin.context = SimpleNamespace()
+    plugin._get_registered_tool = lambda _name: object()
+    plugin._capability_metadata = {}
+    plugin._work_budget = None
+    plugin.control_plane = SimpleNamespace(
+        resolve_principal=lambda _event: SimpleNamespace(
+            role="owner", principal_id="test:owner"
+        ),
+        store=SimpleNamespace(
+            capability=lambda _name: {"status": "active", "risk": "R0"}
+        ),
+        authorize_tool=lambda *_args: (True, "", None),
+        _capability_metadata={},
+    )
+    monkeypatch.setattr(
+        semantic_router_module, "get_agent_job_manager", lambda: Manager()
+    )
+
+    tool = AgentJobControlTool(plugin, "agent_job_start")
+    submission = await tool.call(
+        SimpleNamespace(context=SimpleNamespace(event=event)),
+        tool_name="safe_lookup",
+        arguments={},
+    )
+
+    assert '"job_id": "job-1"' in submission
+    assert extras["agent_control_nested_tool"] is None
+    assert len(callbacks) == 1
+
+    completed = SimpleNamespace(
+        status="succeeded",
+        result="done",
+        error_summary="",
+        error_code="",
+        job_id="job-1",
+    )
+    await callbacks[0](completed, ToolOutcome(status="success"))
+
+    assert len(sent) == 1
+    await callbacks[0](completed, ToolOutcome(status="direct_sent"))
+    assert len(sent) == 1
 
 
 def test_invalid_capability_seed_is_quarantined_and_falls_back(tmp_path) -> None:
