@@ -139,7 +139,9 @@ async def test_adapter_allows_a_response_bundle_fragment(monkeypatch) -> None:
     monkeypatch.setenv(GLOBAL_OUTBOUND_DENY_ENV, "0")
     adapter = AiocqhttpAdapter.__new__(AiocqhttpAdapter)
     adapter.global_outbound_deny_policy = GlobalOutboundDenyPolicy()
-    adapter._raw_onebot_api_call_action = AsyncMock(return_value={"status": "ok"})
+    adapter._raw_onebot_api_call_action = AsyncMock(
+        return_value={"status": "ok", "retcode": 0}
+    )
     monkeypatch.setattr(
         "astrbot.core.platform.sources.aiocqhttp.aiocqhttp_platform_adapter.get_agent_outbound_audit_hashes",
         lambda: ("event-hash", "bundle-hash"),
@@ -156,11 +158,13 @@ async def test_adapter_boundary_passes_explicit_read_only_action(monkeypatch) ->
     monkeypatch.setenv(GLOBAL_OUTBOUND_DENY_ENV, "1")
     adapter = AiocqhttpAdapter.__new__(AiocqhttpAdapter)
     adapter.global_outbound_deny_policy = GlobalOutboundDenyPolicy()
-    adapter._raw_onebot_api_call_action = AsyncMock(return_value={"status": "ok"})
+    adapter._raw_onebot_api_call_action = AsyncMock(
+        return_value={"status": "ok", "retcode": 0}
+    )
 
     result = await adapter._guarded_onebot_api_call_action("get_status")
 
-    assert result == {"status": "ok"}
+    assert result == {"status": "ok", "retcode": 0}
     adapter._raw_onebot_api_call_action.assert_awaited_once_with("get_status")
 
 
@@ -171,7 +175,9 @@ async def test_platform_send_receipt_is_sanitized(monkeypatch, caplog) -> None:
     adapter = AiocqhttpAdapter.__new__(AiocqhttpAdapter)
     adapter.global_outbound_deny_policy = GlobalOutboundDenyPolicy()
     adapter._raw_onebot_api_call_action = AsyncMock(
-        return_value={"status": "ok", "data": {"message_id": "secret-id"}}
+        return_value={
+            "status": "ok", "retcode": 0, "data": {"message_id": "secret-id"}
+        }
     )
     monkeypatch.setattr(
         "astrbot.core.platform.sources.aiocqhttp.aiocqhttp_platform_adapter.get_agent_outbound_audit_hashes",

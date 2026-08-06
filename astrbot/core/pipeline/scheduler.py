@@ -24,6 +24,14 @@ class PipelineScheduler:
             key=lambda x: STAGES_ORDER.index(x.__name__),
         )  # 按照顺序排序
         self.ctx = context  # 上下文对象
+        if platform_manager is not None:
+            platforms = platform_manager.get_insts()
+            if any(
+                platform.meta().name == "aiocqhttp"
+                and not getattr(platform, "_pipeline_reply_sender", None)
+                for platform in platforms
+            ):
+                raise RuntimeError("Pipeline reply sender is not configured")
         self.reply_dispatcher = PipelineReplyDispatcher(
             lambda event: self._resolve_reply_sender(event, platform_manager)
         )

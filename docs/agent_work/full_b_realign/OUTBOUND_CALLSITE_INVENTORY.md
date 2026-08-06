@@ -1,4 +1,12 @@
-# B2.4e.1 Outbound Callsite Inventory
+# B2.4g2b Outbound Callsite Inventory
+
+Current g2b status: explicit ActionClass classification is implemented at the
+global OneBot boundary. Production UNKNOWN actions fail closed even when the
+global deny switch is disabled. Public Event/API and callback paths remain
+controlled; Pipeline replies use the adapter-private raw sender. OneBot
+responses are validated for a consistent `status`/`retcode` envelope before
+success accounting. The historical callsite entries below are retained as
+lineage evidence; P-01/P-02 are now implemented through ReplyDispatcher.
 
 Status: static inventory only. No production behavior was changed in B2.4e.1.
 
@@ -28,7 +36,7 @@ Baseline: `realign/full-b` at `7b9d757720ecac90f92da030bd9a3a812ee5466a`.
 | P-07 | `.../aiocqhttp_message_event.py:219-253` | `send_streaming`, `process_buffer`, `self.send` | `CONTROLLED_DIRECT_OUTBOUND` | Public streaming shares ordinary transport | Keep public controlled streaming; add separate pipeline streaming path |
 | P-08 | `.../aiocqhttp_platform_adapter.py:543-550` | `send_by_session` → `send_message(event=None)` | `CONTROLLED_DIRECT_OUTBOUND` | Proactive/cross-user shares P-04 | Remain public controlled |
 | P-09 | `.../aiocqhttp_platform_adapter.py:514-521` | Gate B fixed `send_group_msg/private_msg` | `SYSTEM_NOTIFICATION` | Must not become ordinary | Preserve explicit system scope |
-| P-10 | `.../aiocqhttp_platform_adapter.py:660` | `self._bot.send(event, err)` | `UNKNOWN` | User-visible error has no explicit category/scope | Classify as controlled error reply before migration |
+| P-10 | `.../aiocqhttp_platform_adapter.py:660` | `self._bot.send(event, err)` | `CONTROLLED_DIRECT_OUTBOUND` | User-visible error reply remains on public guarded bot API | Keep controlled; never route through Pipeline raw sender |
 | P-11 | `.../aiocqhttp_platform_adapter.py:696-704,734-735,779-790` | `bot.call_action(get_*/member/info)` | `NON_USER_VISIBLE` | Generic API surface can accept arbitrary action names | Query-only classification; deny visible sends |
 | P-12 | `.../aiocqhttp_message_event.py:267-273` | `get_group_info/get_group_member_list` | `NON_USER_VISIBLE` | Adapter query | Remain internal query path |
 | P-13 | `.../aiocqhttp_platform_adapter.py:261-277` | WSR/HTTP `call_action` wrappers | `TRANSPORT_INTERNAL` | `_global_outbound_action_checked` can bypass nested checks | Remove authority from checked flag |
@@ -96,7 +104,7 @@ Plugin/callback/direct/proactive/background/Canary
 ```
 
 The shared conversion code may be reused; authority entry points may not be
-shared. `UNKNOWN` must be zero before the L3 implementation begins.
+shared. Production UNKNOWN is zero for the audited aiocqhttp public Action boundary; future unlisted dynamic Actions remain fail-closed.
 
 ## B2.4e.2 test contract
 

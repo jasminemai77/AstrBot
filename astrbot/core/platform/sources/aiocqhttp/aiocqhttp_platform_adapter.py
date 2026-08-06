@@ -48,6 +48,21 @@ from .aiocqhttp_message_event import *
 from .aiocqhttp_message_event import AiocqhttpMessageEvent
 
 
+def _validate_onebot_response(result):
+    """Validate the minimal OneBot response envelope before success accounting."""
+    if not isinstance(result, dict):
+        raise RuntimeError("Malformed OneBot response")
+    status = result.get("status")
+    retcode = result.get("retcode")
+    if status not in {"ok", "failed"} or not isinstance(retcode, int):
+        raise RuntimeError("Malformed OneBot response")
+    if status == "ok" and retcode != 0:
+        raise RuntimeError("Malformed OneBot response")
+    if status == "failed" and retcode == 0:
+        raise RuntimeError("Malformed OneBot response")
+    return result
+
+
 def _reject_unbound_user_visible_action(
     category: OneBotActionCategory,
     event_hash: str,
@@ -421,6 +436,11 @@ class AiocqhttpAdapter(Platform):
             raise
         finally:
             pass
+        try:
+            result = _validate_onebot_response(result)
+        except BaseException:
+            self.global_outbound_deny_policy.complete_one_shot_action(False)
+            raise
         self.global_outbound_deny_policy.complete_one_shot_action(
             not isinstance(result, dict) or result.get("status") in {None, "ok"}
         )
@@ -489,6 +509,11 @@ class AiocqhttpAdapter(Platform):
             raise
         finally:
             pass
+        try:
+            result = _validate_onebot_response(result)
+        except BaseException:
+            self.global_outbound_deny_policy.complete_one_shot_action(False)
+            raise
         succeeded = not isinstance(result, dict) or result.get("status") in {None, "ok"}
         self.global_outbound_deny_policy.complete_one_shot_action(succeeded)
         data = result.get("data") if isinstance(result, dict) else None

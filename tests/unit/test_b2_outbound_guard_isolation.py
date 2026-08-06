@@ -14,11 +14,15 @@ from astrbot.core.operations.global_outbound_deny import (
     GlobalOutboundDenyPolicy,
     UnboundUserVisibleOutboundError,
 )
+from astrbot.core.pipeline.reply_dispatcher import PipelineReplyDispatcher
 from astrbot.core.pipeline.respond import stage as respond_stage_module
 from astrbot.core.pipeline.respond.stage import RespondStage
 from astrbot.core.platform.astrbot_message import AstrBotMessage, MessageMember
 from astrbot.core.platform.message_type import MessageType
 from astrbot.core.platform.platform_metadata import PlatformMetadata
+from astrbot.core.platform.sources.aiocqhttp.aiocqhttp_internal_sender import (
+    AiocqhttpInternalReplySender,
+)
 from astrbot.core.platform.sources.aiocqhttp.aiocqhttp_message_event import (
     AiocqhttpMessageEvent,
 )
@@ -107,6 +111,11 @@ def _stage() -> RespondStage:
     stage.only_llm_result = False
     stage.interval_method = "random"
     stage.interval = [0, 0]
+    stage.reply_dispatcher = PipelineReplyDispatcher(
+        lambda event: AiocqhttpInternalReplySender(
+            event.bot, event.bot._adapter._raw_onebot_api_call_action
+        )
+    )
     return stage
 
 
@@ -134,10 +143,10 @@ async def test_ordinary_result_reaches_adapter_without_bundle_claim_or_permit(
     params = adapter._raw_onebot_api_call_action.await_args.kwargs
     assert action == "send_private_msg"
     assert params["user_id"] == 10001
-    assert event._send_oper_count == 1
+    assert event._send_oper_count == 0
     assert event.get_extra("agent_response_bundle_claimed") is not True
     assert event.get_extra("agent_response_bundle_id") is None
-    assert adapter.global_outbound_deny_policy.snapshot().network_send_call_count == 1
+    assert adapter.global_outbound_deny_policy.snapshot().network_send_call_count == 0
 
 
 @pytest.mark.asyncio
@@ -195,4 +204,4 @@ async def test_adapter_failure_is_not_recorded_as_a_successful_event_send(
 
     adapter._raw_onebot_api_call_action.assert_awaited_once()
     assert event._send_oper_count == 0
-    assert adapter.global_outbound_deny_policy.snapshot().network_send_call_count == 1
+    assert adapter.global_outbound_deny_policy.snapshot().network_send_call_count == 0

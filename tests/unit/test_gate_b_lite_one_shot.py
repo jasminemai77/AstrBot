@@ -178,7 +178,7 @@ async def test_adapter_handles_only_first_qualifying_event_once(monkeypatch) -> 
     """Test that the production adapter path reaches one mocked terminal Action."""
 
     _enable_lite(monkeypatch)
-    raw_wsr_call_action = AsyncMock(return_value={"status": "ok"})
+    raw_wsr_call_action = AsyncMock(return_value={"status": "ok", "retcode": 0})
     monkeypatch.setattr(WebSocketReverseApi, "call_action", raw_wsr_call_action)
     monkeypatch.setattr(HttpApi, "call_action", AsyncMock())
     adapter = AiocqhttpAdapter(
@@ -205,7 +205,7 @@ async def test_concurrent_qualifying_events_produce_one_network_call(
     """Test that concurrent inbound callbacks cannot claim more than one send."""
 
     _enable_lite(monkeypatch)
-    raw_wsr_call_action = AsyncMock(return_value={"status": "ok"})
+    raw_wsr_call_action = AsyncMock(return_value={"status": "ok", "retcode": 0})
     monkeypatch.setattr(WebSocketReverseApi, "call_action", raw_wsr_call_action)
     monkeypatch.setattr(HttpApi, "call_action", AsyncMock())
     adapter = AiocqhttpAdapter(
@@ -256,7 +256,7 @@ async def test_terminal_failed_action_result_closes_permit_without_retry(
     """Test that an explicit failed OneBot Action result is terminal, not a retry."""
 
     _enable_lite(monkeypatch)
-    raw_wsr_call_action = AsyncMock(return_value={"status": "failed"})
+    raw_wsr_call_action = AsyncMock(return_value={"status": "failed", "retcode": 1})
     monkeypatch.setattr(WebSocketReverseApi, "call_action", raw_wsr_call_action)
     monkeypatch.setattr(HttpApi, "call_action", AsyncMock())
     adapter = AiocqhttpAdapter(

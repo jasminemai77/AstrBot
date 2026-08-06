@@ -36,7 +36,11 @@ _USER_VISIBLE_ACTIONS = frozenset(
         "send_group_msg",
         "send_group_forward_msg",
         "send_private_forward_msg",
+        "send_flash_msg",
+        "send_online_file",
+        "send_online_folder",
         "send_like",
+        "set_msg_emoji_like",
         "delete_msg",
         "set_group_kick",
         "set_group_ban",
@@ -58,13 +62,19 @@ _USER_VISIBLE_ACTIONS = frozenset(
     }
 )
 
+_TRANSPORT_INTERNAL_ACTIONS = frozenset({"heartbeat", "ack", "get_status_update"})
+
 
 class OneBotActionCategory(StrEnum):
     """Sanitized categories used by the global OneBot action policy."""
 
-    READ_ONLY = "READ_ONLY"
-    USER_VISIBLE = "USER_VISIBLE"
+    USER_VISIBLE_SEND = "USER_VISIBLE_SEND"
+    USER_VISIBLE_MUTATION = "USER_VISIBLE_MUTATION"
+    NON_USER_VISIBLE_QUERY = "NON_USER_VISIBLE_QUERY"
+    TRANSPORT_INTERNAL = "TRANSPORT_INTERNAL"
     UNKNOWN = "UNKNOWN"
+    READ_ONLY = "NON_USER_VISIBLE_QUERY"
+    USER_VISIBLE = "USER_VISIBLE_SEND"
 
 
 @dataclass(frozen=True)
@@ -128,9 +138,23 @@ class GlobalOutboundDenyPolicy:
         """
 
         if action in _READ_ONLY_ACTIONS:
-            return OneBotActionCategory.READ_ONLY
+            return OneBotActionCategory.NON_USER_VISIBLE_QUERY
+        if action in _TRANSPORT_INTERNAL_ACTIONS:
+            return OneBotActionCategory.TRANSPORT_INTERNAL
+        if action in {
+            "send_msg",
+            "send_private_msg",
+            "send_group_msg",
+            "send_group_forward_msg",
+            "send_private_forward_msg",
+            "send_flash_msg",
+            "send_online_file",
+            "send_online_folder",
+            "upload_group_file",
+        }:
+            return OneBotActionCategory.USER_VISIBLE_SEND
         if action in _USER_VISIBLE_ACTIONS:
-            return OneBotActionCategory.USER_VISIBLE
+            return OneBotActionCategory.USER_VISIBLE_MUTATION
         return OneBotActionCategory.UNKNOWN
 
     def authorize(
@@ -150,13 +174,25 @@ class GlobalOutboundDenyPolicy:
         """
 
         category = self.classify(action)
+        if category is OneBotActionCategory.UNKNOWN:
+            self._outbound_attempt_count += 1
+            self._outbound_denied_count += 1
+            self._unknown_action_denied_count += 1
+            logger.warning(
+                "global_outbound_policy decision=DENY action_category=UNKNOWN "
+                "timestamp_present=true"
+            )
+            raise GlobalOutboundDeniedError()
         if not self.enabled:
             return category
-        if category is OneBotActionCategory.READ_ONLY:
+        if category in {
+            OneBotActionCategory.NON_USER_VISIBLE_QUERY,
+            OneBotActionCategory.TRANSPORT_INTERNAL,
+        }:
             self._read_only_action_allowed_count += 1
             return category
         if (
-            category is OneBotActionCategory.USER_VISIBLE
+            category is OneBotActionCategory.USER_VISIBLE_SEND
             and self._gate_b_lite_authority is not None
             and self._gate_b_lite_authority.claim_if_matching(action, params or {})
         ):
@@ -189,7 +225,10 @@ class GlobalOutboundDenyPolicy:
             category: The already-authorized action category.
         """
 
-        if category is OneBotActionCategory.USER_VISIBLE:
+        if category in {
+            OneBotActionCategory.USER_VISIBLE_SEND,
+            OneBotActionCategory.USER_VISIBLE_MUTATION,
+        }:
             self._network_send_call_count += 1
 
     def snapshot(self) -> GlobalOutboundDenyCounters:
