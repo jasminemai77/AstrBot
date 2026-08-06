@@ -12,5 +12,11 @@
 | B1 mailbox | Existing mailbox focused tests remain green | PASS (31-test focused suite) |
 | B1 background notification | Job-notification `event.send()` remains an isolated special closure | PASS (read-only path review) |
 | B1 aggregate | Default ordinary path executes no Router claim, plan lifecycle, direct tool branch, or direct LLM branch | PASS (focused tests and guard review) |
+| B2.1 no-Plan ordinary result | `tests/unit/test_b2_response_authority_baseline.py::test_unplanned_event_result_uses_one_respond_stage_send` | PASS (one RespondStage send; no reservation/commit/stop) |
+| B2.1 Route Plan defect baseline | `tests/unit/test_b2_response_authority_baseline.py::test_committed_route_plan_currently_blocks_ordinary_response` | PASS as pre-change evidence for B2.2 (current behavior rejects delivery) |
+| B2.1 duplicate ordinary result | `tests/unit/test_b2_response_authority_baseline.py::test_result_hash_prevents_a_second_ordinary_send` | PASS (one visible send) |
+| B2.1 command separation | `tests/unit/test_b2_response_authority_baseline.py::test_router_command_retains_its_separate_stop_and_result_path` | PASS (real handler stop plus one yielded result) |
+| B2.1 mailbox preservation | `tests/unit/test_semantic_router_mailbox.py::test_same_sender_fragments_merge_into_newest_event` | PASS (real coalescing stops the older event) |
+| B2.1 Canary/single-delivery protection | `tests/unit/test_internal_canary_provider_routing.py`, `tests/unit/test_native_search_single_delivery.py` | PASS in the B1 42-test focused suite |
 
-No runtime launch, live outbound, or Canary is permitted for B0/B1 validation.
+No runtime launch, live outbound, or Canary is permitted for B0/B1/B2.1 validation.

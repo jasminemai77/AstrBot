@@ -8,7 +8,7 @@
 | Baseline commit | `4ef16e28650425d7ae78d9ec59a2ed2f181a8b99` |
 | Rollback tag | `rollback/pre-full-b-4ef16e2` |
 | Working tree at B0 entry | Clean (tracked files) |
-| Current implementation state | B1 committed independently as `e5316d40e` |
+| Current implementation state | B1 committed independently as `ba29aff6c5eb3808e52a3e4353a4ce96e1c64665`; B2.1 baseline is ready for its independent commit |
 
 ## Sanitized operational manifest
 
@@ -49,3 +49,22 @@ tokens, endpoints, proxy settings, account identifiers, and raw configuration va
 - Focused static/unit evidence: 42 tests passed; no runtime, external outbound, or Canary run.
 - Exact full production counters are not measured without a runtime harness; the B1
   default-path guards provide the code-level zero-execution boundary.
+
+## B2.1 acceptance status
+
+- Scope: reply-authority audit and baseline tests only; production code: NONE.
+- Current observed defect: `RespondStage` rejects an ordinary result when an
+  event Route Plan is COMMITTED rather than CONSUMED. This is intentionally
+  captured as B2.2 pre-change evidence, not fixed in B2.1.
+- Baseline behavior: an ordinary result without a Route Plan reaches one
+  `RespondStage` send; duplicate final-chain hashes suppress a second send.
+- Special paths: the Router command handler's stop/yield semantics are covered
+  directly; the existing mailbox coalescing suite, Canary suite, and native
+  single-delivery suite remain green.
+- Validation: B2.1 4 passed / 1 existing deprecation warning; B1 focused suite
+  42 passed / 1 existing deprecation warning. No runtime, live outbound,
+  Canary, or remote push was run.
+- Independent review: ACCEPT_WITH_RISK. The B2.1 event double exercises real
+  RespondStage logic but not real AstrMessageEvent/adapter guard enforcement;
+  that coverage is required in B2.3.
+- Next state: STOPPED pending explicit human approval for B2.2.
