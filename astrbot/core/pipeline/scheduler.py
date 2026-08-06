@@ -10,6 +10,7 @@ from astrbot.core.utils.active_event_registry import active_event_registry
 
 from .bootstrap import ensure_builtin_stages_registered
 from .context import PipelineContext
+from .reply_dispatcher import PipelineReplyDispatcher
 from .stage import registered_stages
 from .stage_order import STAGES_ORDER
 
@@ -17,13 +18,26 @@ from .stage_order import STAGES_ORDER
 class PipelineScheduler:
     """管道调度器，负责调度各个阶段的执行"""
 
-    def __init__(self, context: PipelineContext) -> None:
+    def __init__(self, context: PipelineContext, platform_manager=None) -> None:
         ensure_builtin_stages_registered()
         registered_stages.sort(
             key=lambda x: STAGES_ORDER.index(x.__name__),
         )  # 按照顺序排序
         self.ctx = context  # 上下文对象
+        self.reply_dispatcher = PipelineReplyDispatcher(
+            lambda event: self._resolve_reply_sender(event, platform_manager)
+        )
+        self.ctx.reply_dispatcher = self.reply_dispatcher
         self.stages = []  # 存储阶段实例
+
+    @staticmethod
+    def _resolve_reply_sender(event, platform_manager):
+        if platform_manager is None:
+            return None
+        for platform in platform_manager.get_insts():
+            if platform.meta().id == event.get_platform_id():
+                return getattr(platform, "_pipeline_reply_sender", None)
+        return None
 
     async def initialize(self) -> None:
         """初始化管道调度器时, 初始化所有阶段"""

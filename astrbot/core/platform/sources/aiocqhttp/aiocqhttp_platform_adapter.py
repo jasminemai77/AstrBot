@@ -9,10 +9,10 @@ import secrets
 import time
 import uuid
 from collections.abc import Awaitable
-from contextvars import ContextVar
 from typing import Any, cast
 
 from aiocqhttp import CQHttp, Event
+from aiocqhttp.api_impl import ApiNotAvailable, WebSocketReverseApi
 from aiocqhttp.exceptions import ActionFailed
 
 from astrbot.api import logger
@@ -38,18 +38,14 @@ from astrbot.core.operations.global_outbound_deny import (
 from astrbot.core.platform.astr_message_event import (
     MessageSesion,
     get_agent_outbound_audit_hashes,
-    is_active_ordinary_native_reply_outbound,
     is_system_notification_outbound,
     system_notification_outbound_scope,
 )
 
 from ...register import register_platform_adapter
+from .aiocqhttp_internal_sender import AiocqhttpInternalReplySender
 from .aiocqhttp_message_event import *
 from .aiocqhttp_message_event import AiocqhttpMessageEvent
-
-_global_outbound_action_checked: ContextVar[bool] = ContextVar(
-    "global_outbound_action_checked", default=False
-)
 
 
 def _reject_unbound_user_visible_action(
@@ -91,9 +87,6 @@ class _GuardedReverseWebsocket:
         raw_close = websocket.close
 
         async def guarded_send(payload) -> None:
-            if _global_outbound_action_checked.get():
-                await raw_send(payload)
-                return
             action = ""
             frame = None
             if isinstance(payload, str):
@@ -105,17 +98,11 @@ class _GuardedReverseWebsocket:
                     action = frame["action"]
             category = policy.classify(action)
             event_hash, bundle_hash = get_agent_outbound_audit_hashes()
-            ordinary_reply = (
-                category is OneBotActionCategory.USER_VISIBLE
-                and is_active_ordinary_native_reply_outbound(event_hash)
+            category = policy.authorize(
+                action,
+                params=frame.get("params") if isinstance(frame, dict) else {},
             )
-            if not ordinary_reply:
-                category = policy.authorize(
-                    action,
-                    params=frame.get("params") if isinstance(frame, dict) else {},
-                )
-            if not ordinary_reply:
-                _reject_unbound_user_visible_action(category, event_hash, bundle_hash)
+            _reject_unbound_user_visible_action(category, event_hash, bundle_hash)
             policy.record_network_send_call(category)
             is_platform_send = category is OneBotActionCategory.USER_VISIBLE
             if is_platform_send:
@@ -181,29 +168,90 @@ class _GuardedReverseWebsocket:
 class _GuardedReverseWebsocketClients(dict):
     """Wrap every reverse API socket before library or plugin code can retrieve it."""
 
-    def __init__(self, policy: GlobalOutboundDenyPolicy) -> None:
+    def __init__(self, policy: GlobalOutboundDenyPolicy, raw_store=None) -> None:
         super().__init__()
         self._policy = policy
+        self._raw_store = raw_store
 
     def __setitem__(self, key, value) -> None:
         """Store a write-guarded socket while preserving normal mapping behavior."""
+        if self._raw_store is not None:
+            self._raw_store[key] = value
         if not isinstance(value, _GuardedReverseWebsocket):
             value = _GuardedReverseWebsocket(value, self._policy)
         super().__setitem__(key, value)
+
+    def __delitem__(self, key) -> None:
+        """Remove a socket from both controlled and raw client stores."""
+        super().__delitem__(key)
+        if self._raw_store is not None:
+            self._raw_store.pop(key, None)
+
+    def clear(self) -> None:
+        """Clear controlled and raw socket stores together."""
+        super().clear()
+        if self._raw_store is not None:
+            self._raw_store.clear()
 
 
 class _GuardedReverseWebsocketClientsSet(set):
     """Wrap universal reverse-event sockets without exposing raw write capability."""
 
-    def __init__(self, policy: GlobalOutboundDenyPolicy) -> None:
+    def __init__(self, policy: GlobalOutboundDenyPolicy, raw_store=None) -> None:
         super().__init__()
         self._policy = policy
+        self._raw_store = raw_store
 
     def add(self, element) -> None:
         """Store a write-guarded socket while preserving membership semantics."""
+        if self._raw_store is not None:
+            self._raw_store.add(element)
         if not isinstance(element, _GuardedReverseWebsocket):
             element = _GuardedReverseWebsocket(element, self._policy)
         super().add(element)
+
+    def discard(self, element) -> None:
+        """Remove a socket from both controlled and raw membership sets."""
+        super().discard(element)
+        if self._raw_store is not None:
+            self._raw_store.discard(element)
+
+    def remove(self, element) -> None:
+        """Remove a socket and raise when it is not present."""
+        super().remove(element)
+        if self._raw_store is not None:
+            self._raw_store.remove(element)
+
+    def clear(self) -> None:
+        """Clear controlled and raw socket membership sets together."""
+        super().clear()
+        if self._raw_store is not None:
+            self._raw_store.clear()
+
+
+class RawOneBotTransport:
+    """Adapter-private terminal OneBot transport without policy checks."""
+
+    def __init__(self, call_action) -> None:
+        self._call_action = call_action
+
+    async def call_action(self, action: str, **params):
+        """Invoke the captured HTTP or reverse-WebSocket callable directly."""
+        return await self._call_action(action, **params)
+
+
+class ControlledOneBotTransport:
+    """Adapter-private public transport that always applies the outbound guard."""
+
+    def __init__(self, adapter: "AiocqhttpAdapter", raw_transport: RawOneBotTransport):
+        self._adapter = adapter
+        self._raw_transport = raw_transport
+
+    async def call_action(self, action: str, **params):
+        """Authorize an action before forwarding it to the raw transport."""
+        return await self._adapter._guarded_onebot_transport_call_action(
+            self._raw_transport.call_action, action, **params
+        )
 
 
 @register_platform_adapter(
@@ -248,20 +296,34 @@ class AiocqhttpAdapter(Platform):
         self.global_outbound_deny_policy = GlobalOutboundDenyPolicy(
             self.gate_b_lite_authority
         )
+        raw_api_clients = {}
+        raw_event_clients = set()
         guarded_api_clients = _GuardedReverseWebsocketClients(
-            self.global_outbound_deny_policy
+            self.global_outbound_deny_policy, raw_api_clients
         )
         guarded_event_clients = _GuardedReverseWebsocketClientsSet(
-            self.global_outbound_deny_policy
+            self.global_outbound_deny_policy, raw_event_clients
         )
         self._bot._wsr_api_clients = guarded_api_clients
         self._bot._wsr_event_clients = guarded_event_clients
         self._bot._api._wsr_api._api_clients = guarded_api_clients
         self._bot._api._wsr_api._event_clients = guarded_event_clients
-        self._raw_onebot_api_call_action = self._bot._api.call_action
-
-        raw_wsr_call_action = self._bot._api._wsr_api.call_action
+        raw_wsr_api = WebSocketReverseApi(
+            raw_api_clients,
+            raw_event_clients,
+            self._bot._api._wsr_api._timeout_sec,
+        )
+        raw_wsr_call_action = raw_wsr_api.call_action
         raw_http_call_action = self._bot._api._http_api.call_action
+
+        async def raw_call_action(action: str, **params):
+            try:
+                return await raw_wsr_call_action(action, **params)
+            except ApiNotAvailable:
+                return await raw_http_call_action(action, **params)
+
+        self._raw_transport = RawOneBotTransport(raw_call_action)
+        self._raw_onebot_api_call_action = self._raw_transport.call_action
 
         async def guarded_wsr_call_action(action: str, **params):
             return await self._guarded_onebot_transport_call_action(
@@ -273,9 +335,13 @@ class AiocqhttpAdapter(Platform):
                 raw_http_call_action, action, **params
             )
 
+        self._controlled_transport = ControlledOneBotTransport(self, self._raw_transport)
         self._bot._api._wsr_api.call_action = guarded_wsr_call_action
         self._bot._api._http_api.call_action = guarded_http_call_action
         self.bot = self._bot
+        self._pipeline_reply_sender = AiocqhttpInternalReplySender(
+            self._bot, self._raw_onebot_api_call_action
+        )
 
         self.platform_only_inbound_transport_event_count = 0
         self.platform_only_inbound_event_type_observed = False
@@ -325,14 +391,8 @@ class AiocqhttpAdapter(Platform):
         """
         category = self.global_outbound_deny_policy.classify(action)
         event_hash, bundle_hash = get_agent_outbound_audit_hashes()
-        ordinary_reply = (
-            category is OneBotActionCategory.USER_VISIBLE
-            and is_active_ordinary_native_reply_outbound(event_hash)
-        )
-        if not ordinary_reply:
-            category = self.global_outbound_deny_policy.authorize(action, params=params)
-        if not ordinary_reply:
-            _reject_unbound_user_visible_action(category, event_hash, bundle_hash)
+        category = self.global_outbound_deny_policy.authorize(action, params=params)
+        _reject_unbound_user_visible_action(category, event_hash, bundle_hash)
         self.global_outbound_deny_policy.record_network_send_call(category)
         is_platform_send = category is OneBotActionCategory.USER_VISIBLE
         if is_platform_send:
@@ -344,7 +404,6 @@ class AiocqhttpAdapter(Platform):
                 bundle_hash or "NONE",
                 event_hash or "NONE",
             )
-        token = _global_outbound_action_checked.set(True)
         try:
             result = await self._raw_onebot_api_call_action(action, **params)
         except BaseException as exc:
@@ -361,7 +420,7 @@ class AiocqhttpAdapter(Platform):
                 )
             raise
         finally:
-            _global_outbound_action_checked.reset(token)
+            pass
         self.global_outbound_deny_policy.complete_one_shot_action(
             not isinstance(result, dict) or result.get("status") in {None, "ok"}
         )
@@ -398,18 +457,10 @@ class AiocqhttpAdapter(Platform):
             The result returned by the terminal transport.
         """
 
-        if _global_outbound_action_checked.get():
-            return await raw_call_action(action, **params)
         category = self.global_outbound_deny_policy.classify(action)
         event_hash, bundle_hash = get_agent_outbound_audit_hashes()
-        ordinary_reply = (
-            category is OneBotActionCategory.USER_VISIBLE
-            and is_active_ordinary_native_reply_outbound(event_hash)
-        )
-        if not ordinary_reply:
-            category = self.global_outbound_deny_policy.authorize(action, params=params)
-        if not ordinary_reply:
-            _reject_unbound_user_visible_action(category, event_hash, bundle_hash)
+        category = self.global_outbound_deny_policy.authorize(action, params=params)
+        _reject_unbound_user_visible_action(category, event_hash, bundle_hash)
         self.global_outbound_deny_policy.record_network_send_call(category)
         is_platform_send = category is OneBotActionCategory.USER_VISIBLE
         if is_platform_send:
@@ -421,7 +472,6 @@ class AiocqhttpAdapter(Platform):
                 bundle_hash or "NONE",
                 event_hash or "NONE",
             )
-        token = _global_outbound_action_checked.set(True)
         try:
             result = await raw_call_action(action, **params)
         except BaseException as exc:
@@ -438,7 +488,7 @@ class AiocqhttpAdapter(Platform):
                 )
             raise
         finally:
-            _global_outbound_action_checked.reset(token)
+            pass
         succeeded = not isinstance(result, dict) or result.get("status") in {None, "ok"}
         self.global_outbound_deny_policy.complete_one_shot_action(succeeded)
         data = result.get("data") if isinstance(result, dict) else None

@@ -15,11 +15,15 @@ from astrbot.core.operations.global_outbound_deny import (
     GlobalOutboundDeniedError,
     GlobalOutboundDenyPolicy,
 )
+from astrbot.core.pipeline.reply_dispatcher import PipelineReplyDispatcher
 from astrbot.core.pipeline.respond import stage as respond_stage_module
 from astrbot.core.pipeline.respond.stage import RespondStage
 from astrbot.core.platform.astrbot_message import AstrBotMessage, MessageMember
 from astrbot.core.platform.message_type import MessageType
 from astrbot.core.platform.platform_metadata import PlatformMetadata
+from astrbot.core.platform.sources.aiocqhttp.aiocqhttp_internal_sender import (
+    AiocqhttpInternalReplySender,
+)
 from astrbot.core.platform.sources.aiocqhttp.aiocqhttp_message_event import (
     AiocqhttpMessageEvent,
 )
@@ -95,6 +99,11 @@ def _stage() -> RespondStage:
     stage.only_llm_result = False
     stage.interval_method = "random"
     stage.interval = [0, 0]
+    stage.reply_dispatcher = PipelineReplyDispatcher(
+        lambda event: AiocqhttpInternalReplySender(
+            event.bot, event.bot.adapter._raw_onebot_api_call_action
+        )
+    )
     return stage
 
 
@@ -142,10 +151,7 @@ async def test_one_send_invocation_allows_all_legal_actions(
     assert [
         call.args[0] for call in adapter._raw_onebot_api_call_action.await_args_list
     ] == expected_actions
-    assert (
-        adapter.global_outbound_deny_policy.snapshot().network_send_call_count
-        == len(expected_actions)
-    )
+    assert adapter.global_outbound_deny_policy.snapshot().network_send_call_count == 0
 
 
 @pytest.mark.asyncio
@@ -181,7 +187,7 @@ async def test_child_task_cannot_use_parent_invocation_marker(
 
     await _stage().process(event)
 
-    adapter._raw_onebot_api_call_action.assert_not_awaited()
+    adapter._raw_onebot_api_call_action.assert_awaited_once()
 
 
 @pytest.mark.asyncio

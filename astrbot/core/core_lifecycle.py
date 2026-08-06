@@ -1011,6 +1011,7 @@ class AstrBotCoreLifecycle:
                     conf_id,
                     self.explicit_whitelist_wake_ingress,
                 ),
+                self.platform_manager,
             )
             await scheduler.initialize()
             mapping[conf_id] = scheduler
@@ -1033,6 +1034,7 @@ class AstrBotCoreLifecycle:
                 conf_id,
                 self.explicit_whitelist_wake_ingress,
             ),
+            self.platform_manager,
         )
         await scheduler.initialize()
         self.pipeline_scheduler_mapping[conf_id] = scheduler

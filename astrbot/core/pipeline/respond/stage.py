@@ -23,7 +23,6 @@ from astrbot.core.message.message_event_result import MessageChain, ResultConten
 from astrbot.core.operations.native_search_trace import native_search_trace
 from astrbot.core.platform.astr_message_event import (
     AstrMessageEvent,
-    ordinary_native_reply_outbound_scope,
 )
 from astrbot.core.star.star_handler import EventType
 from astrbot.core.utils.path_util import path_Mapping
@@ -68,6 +67,7 @@ class RespondStage(Stage):
 
     async def initialize(self, ctx: PipelineContext) -> None:
         self.ctx = ctx
+        self.reply_dispatcher = ctx.reply_dispatcher
         self.config = ctx.astrbot_config
         self.platform_settings: dict = self.config.get("platform_settings", {})
 
@@ -190,8 +190,7 @@ class RespondStage(Stage):
                 visible_send_count_before=0,
             )
             try:
-                with ordinary_native_reply_outbound_scope(event):
-                    await event.send(chain)
+                await self.reply_dispatcher.send(event, chain)
             except Exception as exc:  # noqa: BLE001
                 native_search_trace(
                     "NATIVE_REPLY_SEND_END",
@@ -405,7 +404,9 @@ class RespondStage(Stage):
                 else DeliverySurface.STREAMING_DELTA
             )
             with event.agent_delivery_scope(surface):
-                await event.send_streaming(controlled_stream(), realtime_segmenting)
+                await self.reply_dispatcher.send_streaming(
+                    event, controlled_stream(), realtime_segmenting
+                )
             return
         if len(result.chain) > 0:
             # 检查路径映射

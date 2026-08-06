@@ -133,6 +133,14 @@ def _stage() -> RespondStage:
     stage.only_llm_result = False
     stage.interval_method = "random"
     stage.interval = [0, 0]
+    class _FixtureDispatcher:
+        async def send(self, event, chain):
+            await event.send(chain)
+
+        async def send_streaming(self, event, generator, use_fallback=False):
+            await event.send_streaming(generator, use_fallback=use_fallback)
+
+    stage.reply_dispatcher = _FixtureDispatcher()
     return stage
 
 
