@@ -48,7 +48,7 @@ Historical TODOs under `unified_semantic_routing_overhaul/` and
 - [x] Complete independent pre-commit review (`ACCEPT_WITH_RISK`).
 - [x] Commit B2.2 separately; the exact SHA is reported with this verified slice.
 
-## Current sprint: B2.3
+## Current sprint: B2.4a-L3
 
 - [x] Isolate ordinary RespondStage replies from response-bundle and outbound
   guard prerequisites without weakening special-path protections.
@@ -56,6 +56,14 @@ Historical TODOs under `unified_semantic_routing_overhaul/` and
   isolation, and SDK failure propagation.
 - [x] Complete independent pre-commit review and commit this slice separately.
 - [ ] B2.4 remains pending explicit approval; do not begin it automatically.
+
+## B2.4a-L3 marker isolation repair
+
+- [x] Confirm L3 authorization and clean B2.3 baseline.
+- [x] Replace bool-only marker with owner-task/event-bound one-shot marker.
+- [x] Add child-task, TaskGroup, concurrent, event-binding, and cleanup tests.
+- [x] Run B2.4a, B2.1-B2.3, Gate B Lite, and B1 regressions.
+- [ ] Complete independent review and commit; stop after commit.
 
 ## Explicitly out of scope for this round
 

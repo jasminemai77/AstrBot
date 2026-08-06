@@ -104,4 +104,20 @@ tokens, endpoints, proxy settings, account identifiers, and raw configuration va
 - Validation: B2.3 focused suite 4 passed; B2.1/B2.2 plus guard/native suites
   52 passed; B1 exact suite 42 passed. One existing deprecation warning remains.
 - No runtime, live outbound, Canary run, or remote push was performed.
-- Independent review: pending final read-only report.
+- Independent review: B2.4a review pending before commit.
+
+## B2.4a-L3 acceptance status
+
+- Scope is limited to the ordinary reply marker definition, RespondStage scope
+  binding, aiocqhttp marker validation/consumption, and dedicated tests.
+- Marker now carries owner asyncio task and event audit identity and is consumed
+  once at the first valid USER_VISIBLE boundary. Inherited child tasks fail the
+  owner-task check and remain guarded.
+- Validation: B2.4a isolation 5 passed; B2.4a plus B2.1/B2.2/B2.3/Gate/native
+  focused collection 71 passed; B1 exact suite 42 passed. Existing warnings remain.
+- No runtime, Canary execution, real outbound, or remote push was performed.
+- B2.4 final documentation closeout and B3 remain pending.
+- Independent review: ACCEPT_WITH_RISK. Residual risk: multipart ordinary
+  `Node`/`Nodes`/`File` sends may issue multiple OneBot actions while the
+  one-shot marker authorizes only the first boundary; no production expansion
+  was made for that out-of-scope compatibility case.

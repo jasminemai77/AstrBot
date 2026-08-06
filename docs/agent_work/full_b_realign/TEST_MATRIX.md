@@ -26,5 +26,9 @@
 | B2.3 global deny isolation | `tests/unit/test_b2_outbound_guard_isolation.py::test_ordinary_current_event_isolated_from_global_deny_policy` | PASS (ordinary current event only) |
 | B2.3 direct-send protection | `tests/unit/test_b2_outbound_guard_isolation.py::test_unbound_direct_adapter_send_remains_denied_before_sdk_call` | PASS |
 | B2.3 failure propagation | `tests/unit/test_b2_outbound_guard_isolation.py::test_adapter_failure_is_not_recorded_as_a_successful_event_send` | PASS |
+| B2.4a child task inheritance | `tests/unit/test_b24a_marker_isolation.py::test_create_task_inherits_value_but_cannot_use_parent_marker` | PASS |
+| B2.4a TaskGroup inheritance | `tests/unit/test_b24a_marker_isolation.py::test_task_group_children_cannot_consume_parent_marker` | PASS |
+| B2.4a one-shot/cleanup | `tests/unit/test_b24a_marker_isolation.py::test_marker_is_one_shot_and_scope_cleanup_survives_failure` | PASS |
+| B2.4a concurrency/event binding | `tests/unit/test_b24a_marker_isolation.py::test_concurrent_parent_scopes_are_isolated_and_event_bound` | PASS |
 
 No runtime launch, live outbound, or Canary is permitted for B0/B1/B2.1 validation.

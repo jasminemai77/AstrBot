@@ -190,7 +190,7 @@ class RespondStage(Stage):
                 visible_send_count_before=0,
             )
             try:
-                with ordinary_native_reply_outbound_scope():
+                with ordinary_native_reply_outbound_scope(event):
                     await event.send(chain)
             except Exception as exc:  # noqa: BLE001
                 native_search_trace(

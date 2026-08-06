@@ -7,6 +7,7 @@ import re
 import uuid
 from collections.abc import AsyncGenerator
 from contextlib import contextmanager
+from dataclasses import dataclass
 from time import time
 from typing import Any
 
@@ -78,9 +79,19 @@ _AGENT_OUTBOUND_AUDIT_SCOPE: contextvars.ContextVar[tuple[str, str] | None] = (
 _SYSTEM_NOTIFICATION_OUTBOUND_SCOPE: contextvars.ContextVar[bool] = (
     contextvars.ContextVar("system_notification_outbound_scope", default=False)
 )
-_ORDINARY_NATIVE_REPLY_OUTBOUND_SCOPE: contextvars.ContextVar[bool] = (
-    contextvars.ContextVar("ordinary_native_reply_outbound_scope", default=False)
-)
+
+
+@dataclass(frozen=True)
+class _OrdinaryNativeReplyMarker:
+    """Task- and event-bound one-shot authority for one native reply send."""
+
+    owner_task: asyncio.Task[Any]
+    event_hash: str
+
+
+_ORDINARY_NATIVE_REPLY_OUTBOUND_SCOPE: contextvars.ContextVar[
+    _OrdinaryNativeReplyMarker | None
+] = contextvars.ContextVar("ordinary_native_reply_outbound_scope", default=None)
 
 
 def get_agent_outbound_audit_hashes() -> tuple[str, str]:
@@ -111,22 +122,54 @@ def is_ordinary_native_reply_outbound() -> bool:
         Whether the private RespondStage ordinary-reply marker is active.
     """
 
-    return _ORDINARY_NATIVE_REPLY_OUTBOUND_SCOPE.get()
+    marker = _ORDINARY_NATIVE_REPLY_OUTBOUND_SCOPE.get()
+    return marker is not None and marker.owner_task is asyncio.current_task()
 
 
 @contextmanager
-def ordinary_native_reply_outbound_scope():
+def ordinary_native_reply_outbound_scope(event: Any):
     """Mark one task-local native ordinary reply send.
 
     Yields:
         None while the current RespondStage send is active.
     """
 
-    token = _ORDINARY_NATIVE_REPLY_OUTBOUND_SCOPE.set(True)
+    owner_task = asyncio.current_task()
+    if owner_task is None:
+        raise RuntimeError("ordinary reply scope requires an active asyncio task")
+    event_identity = getattr(event, "event_correlation_id", "")
+    event_hash = hashlib.sha256(str(event_identity).encode("utf-8")).hexdigest()[:16]
+    marker = _OrdinaryNativeReplyMarker(
+        owner_task=owner_task,
+        event_hash=event_hash,
+    )
+    token = _ORDINARY_NATIVE_REPLY_OUTBOUND_SCOPE.set(marker)
     try:
         yield
     finally:
         _ORDINARY_NATIVE_REPLY_OUTBOUND_SCOPE.reset(token)
+
+
+def consume_ordinary_native_reply_outbound(event_hash: str) -> bool:
+    """Consume the current task's matching ordinary reply marker once.
+
+    Args:
+        event_hash: Current outbound audit event hash.
+
+    Returns:
+        Whether the marker matched the owner task and event and was consumed.
+    """
+
+    marker = _ORDINARY_NATIVE_REPLY_OUTBOUND_SCOPE.get()
+    if (
+        marker is None
+        or marker.owner_task is not asyncio.current_task()
+        or not event_hash
+        or marker.event_hash != event_hash
+    ):
+        return False
+    _ORDINARY_NATIVE_REPLY_OUTBOUND_SCOPE.set(None)
+    return True
 
 
 @contextmanager

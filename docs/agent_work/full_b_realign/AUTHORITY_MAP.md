@@ -41,7 +41,7 @@ event.result
 | Concern | Current B2.1 observation | Planned handling |
 | --- | --- | --- |
 | Route Plan lifecycle | B2.2 removes every RespondStage lifecycle read | Route Plan remains upstream/B3 metadata and execution-policy work, not reply authority |
-| Bundle and unbound-outbound guard | Ordinary reply uses a private RespondStage task-local marker; controlled paths remain bound | B2.3 isolates ordinary replies without disabling special-path protection |
+| Bundle and unbound-outbound guard | Ordinary reply uses a private RespondStage owner-task/event-bound one-shot marker; controlled paths remain bound | B2.4a closes inherited-task leakage without disabling special-path protection |
 | Command terminality | Router commands call `stop_event()` before yielding their own result | Preserve as a special command path |
 | Mailbox cancellation | Coalescing/superseding may stop old queued events | Preserve as queue cancellation, not ordinary reply authority |
 | Background/proactive/Canary | Separate direct notification, proactive capability, and Canary restrictions remain | Preserve; do not use ordinary-reply changes to broaden them |

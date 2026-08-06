@@ -37,8 +37,8 @@ from astrbot.core.operations.global_outbound_deny import (
 )
 from astrbot.core.platform.astr_message_event import (
     MessageSesion,
+    consume_ordinary_native_reply_outbound,
     get_agent_outbound_audit_hashes,
-    is_ordinary_native_reply_outbound,
     is_system_notification_outbound,
     system_notification_outbound_scope,
 )
@@ -104,16 +104,16 @@ class _GuardedReverseWebsocket:
                 if isinstance(frame, dict) and isinstance(frame.get("action"), str):
                     action = frame["action"]
             category = policy.classify(action)
+            event_hash, bundle_hash = get_agent_outbound_audit_hashes()
             ordinary_reply = (
                 category is OneBotActionCategory.USER_VISIBLE
-                and is_ordinary_native_reply_outbound()
+                and consume_ordinary_native_reply_outbound(event_hash)
             )
             if not ordinary_reply:
                 category = policy.authorize(
                     action,
                     params=frame.get("params") if isinstance(frame, dict) else {},
                 )
-            event_hash, bundle_hash = get_agent_outbound_audit_hashes()
             if not ordinary_reply:
                 _reject_unbound_user_visible_action(category, event_hash, bundle_hash)
             policy.record_network_send_call(category)
@@ -324,13 +324,13 @@ class AiocqhttpAdapter(Platform):
             GlobalOutboundDeniedError: When global denial blocks a side effect.
         """
         category = self.global_outbound_deny_policy.classify(action)
+        event_hash, bundle_hash = get_agent_outbound_audit_hashes()
         ordinary_reply = (
             category is OneBotActionCategory.USER_VISIBLE
-            and is_ordinary_native_reply_outbound()
+            and consume_ordinary_native_reply_outbound(event_hash)
         )
         if not ordinary_reply:
             category = self.global_outbound_deny_policy.authorize(action, params=params)
-        event_hash, bundle_hash = get_agent_outbound_audit_hashes()
         if not ordinary_reply:
             _reject_unbound_user_visible_action(category, event_hash, bundle_hash)
         self.global_outbound_deny_policy.record_network_send_call(category)
@@ -401,13 +401,13 @@ class AiocqhttpAdapter(Platform):
         if _global_outbound_action_checked.get():
             return await raw_call_action(action, **params)
         category = self.global_outbound_deny_policy.classify(action)
+        event_hash, bundle_hash = get_agent_outbound_audit_hashes()
         ordinary_reply = (
             category is OneBotActionCategory.USER_VISIBLE
-            and is_ordinary_native_reply_outbound()
+            and consume_ordinary_native_reply_outbound(event_hash)
         )
         if not ordinary_reply:
             category = self.global_outbound_deny_policy.authorize(action, params=params)
-        event_hash, bundle_hash = get_agent_outbound_audit_hashes()
         if not ordinary_reply:
             _reject_unbound_user_visible_action(category, event_hash, bundle_hash)
         self.global_outbound_deny_policy.record_network_send_call(category)
