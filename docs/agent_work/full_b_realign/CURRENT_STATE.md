@@ -121,3 +121,20 @@ tokens, endpoints, proxy settings, account identifiers, and raw configuration va
   `Node`/`Nodes`/`File` sends may issue multiple OneBot actions while the
   one-shot marker authorizes only the first boundary; no production expansion
   was made for that out-of-scope compatibility case.
+
+## B2.4b-L3 acceptance status
+
+- The ordinary marker now represents one active `AstrMessageEvent.send`
+  invocation, not one OneBot action. It carries owner task, event hash, and a
+  fresh invocation identity; all actions emitted synchronously inside the
+  invocation validate the same active marker.
+- Adapter boundaries no longer consume the marker per action. The outer
+  RespondStage invocation scope resets it on normal return, exception, or
+  cancellation, and a later `event.send()` receives a fresh identity.
+- Mixed Node/Plain and fresh second invocation tests pass. No other Adapter,
+  Provider, Runner, Tool, Route Plan, or B3 code was changed.
+- B2.4b focused plus B2.4a/B2.3/B2 regressions: 73 passed; B1 exact suite:
+  42 passed. Existing deprecation warning remains.
+- Independent review pending. Runtime, Canary execution, and real outbound
+  remain unperformed.
+- B2.4b independent review: pending final read-only report.

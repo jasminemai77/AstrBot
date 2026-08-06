@@ -30,5 +30,7 @@
 | B2.4a TaskGroup inheritance | `tests/unit/test_b24a_marker_isolation.py::test_task_group_children_cannot_consume_parent_marker` | PASS |
 | B2.4a one-shot/cleanup | `tests/unit/test_b24a_marker_isolation.py::test_marker_is_one_shot_and_scope_cleanup_survives_failure` | PASS |
 | B2.4a concurrency/event binding | `tests/unit/test_b24a_marker_isolation.py::test_concurrent_parent_scopes_are_isolated_and_event_bound` | PASS |
+| B2.4b mixed logical send | `tests/unit/test_b24b_send_invocation.py::test_one_send_invocation_allows_all_legal_actions` | PASS (one event send, multiple OneBot actions) |
+| B2.4b fresh invocation | `tests/unit/test_b24b_send_invocation.py::test_marker_does_not_leak_to_second_invocation_or_direct_send` | PASS |
 
 No runtime launch, live outbound, or Canary is permitted for B0/B1/B2.1 validation.

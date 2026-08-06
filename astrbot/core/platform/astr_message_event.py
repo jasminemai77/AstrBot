@@ -87,6 +87,7 @@ class _OrdinaryNativeReplyMarker:
 
     owner_task: asyncio.Task[Any]
     event_hash: str
+    invocation_identity: str
 
 
 _ORDINARY_NATIVE_REPLY_OUTBOUND_SCOPE: contextvars.ContextVar[
@@ -142,6 +143,7 @@ def ordinary_native_reply_outbound_scope(event: Any):
     marker = _OrdinaryNativeReplyMarker(
         owner_task=owner_task,
         event_hash=event_hash,
+        invocation_identity=uuid.uuid4().hex,
     )
     token = _ORDINARY_NATIVE_REPLY_OUTBOUND_SCOPE.set(marker)
     try:
@@ -170,6 +172,26 @@ def consume_ordinary_native_reply_outbound(event_hash: str) -> bool:
         return False
     _ORDINARY_NATIVE_REPLY_OUTBOUND_SCOPE.set(None)
     return True
+
+
+def is_active_ordinary_native_reply_outbound(event_hash: str) -> bool:
+    """Validate the active invocation without consuming it.
+
+    Args:
+        event_hash: Current outbound audit event hash.
+
+    Returns:
+        Whether the current task holds the matching active invocation marker.
+    """
+
+    marker = _ORDINARY_NATIVE_REPLY_OUTBOUND_SCOPE.get()
+    return bool(
+        marker is not None
+        and marker.owner_task is asyncio.current_task()
+        and bool(marker.invocation_identity)
+        and event_hash
+        and marker.event_hash == event_hash
+    )
 
 
 @contextmanager

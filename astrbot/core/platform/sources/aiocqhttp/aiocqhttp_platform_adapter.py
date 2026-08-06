@@ -37,8 +37,8 @@ from astrbot.core.operations.global_outbound_deny import (
 )
 from astrbot.core.platform.astr_message_event import (
     MessageSesion,
-    consume_ordinary_native_reply_outbound,
     get_agent_outbound_audit_hashes,
+    is_active_ordinary_native_reply_outbound,
     is_system_notification_outbound,
     system_notification_outbound_scope,
 )
@@ -107,7 +107,7 @@ class _GuardedReverseWebsocket:
             event_hash, bundle_hash = get_agent_outbound_audit_hashes()
             ordinary_reply = (
                 category is OneBotActionCategory.USER_VISIBLE
-                and consume_ordinary_native_reply_outbound(event_hash)
+                and is_active_ordinary_native_reply_outbound(event_hash)
             )
             if not ordinary_reply:
                 category = policy.authorize(
@@ -327,7 +327,7 @@ class AiocqhttpAdapter(Platform):
         event_hash, bundle_hash = get_agent_outbound_audit_hashes()
         ordinary_reply = (
             category is OneBotActionCategory.USER_VISIBLE
-            and consume_ordinary_native_reply_outbound(event_hash)
+            and is_active_ordinary_native_reply_outbound(event_hash)
         )
         if not ordinary_reply:
             category = self.global_outbound_deny_policy.authorize(action, params=params)
@@ -404,7 +404,7 @@ class AiocqhttpAdapter(Platform):
         event_hash, bundle_hash = get_agent_outbound_audit_hashes()
         ordinary_reply = (
             category is OneBotActionCategory.USER_VISIBLE
-            and consume_ordinary_native_reply_outbound(event_hash)
+            and is_active_ordinary_native_reply_outbound(event_hash)
         )
         if not ordinary_reply:
             category = self.global_outbound_deny_policy.authorize(action, params=params)
