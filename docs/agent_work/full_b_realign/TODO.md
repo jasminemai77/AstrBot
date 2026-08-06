@@ -80,6 +80,15 @@ Historical TODOs under `unified_semantic_routing_overhaul/` and
 - RespondStage, AstrMessageEvent, AgentRunner, ProviderManager, and FunctionToolManager changes.
 - Runtime launch, external outbound, Canary, gray release, remote push, and runtime-data cleanup.
 
+## B2.4l-L2 baseline governance proposal
+
+- [x] Freeze `B1_LEGACY_42` as `UNVERIFIABLE` with provenance evidence.
+- [x] Define contract-based `B1_STABLE_SUITE_V2` as `PROPOSED_NOT_ACTIVE`.
+- [x] Classify layered image as external integration with unavailable resource.
+- [x] Define `GATE_B_LITE_V2` as a non-active proposal.
+- [x] Add exact-node manifest validation and execution helpers.
+- [ ] Obtain independent review and human approval; do not activate V2 or enter B2.4k-B.
+
 ## B2.4e.1-L2 static inventory
 
 - [x] Verify `realign/full-b` baseline and clean worktree.

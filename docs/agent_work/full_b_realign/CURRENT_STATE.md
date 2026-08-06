@@ -10,6 +10,14 @@
 | Working tree at B0 entry | Clean (tracked files) |
 | Current implementation state | B1 committed as `ba29aff6c5eb3808e52a3e4353a4ce96e1c64665`; B2.1 committed as `5f6e14a36efdd400041d9106abf30f845c06736c`; B2.2 committed as `fd00567602179be93bd3648defd3a90c0ca9eccc`; B2.3 is the current uncommitted slice |
 
+## B2.4l baseline governance proposal
+
+- `B1_LEGACY_42 = UNVERIFIABLE`: historical aggregate only; no exact node-ID manifest was recovered.
+- `B1_STABLE_SUITE_V2 = PROPOSED_NOT_ACTIVE`: contract-based proposal in `B1_BASELINE_REDEFINITION.md`.
+- `GATE_B_LITE_V1 = BLOCKED_BY_LEGACY_PROVENANCE` for formal B2 closure.
+- `GATE_B_LITE_V2 = PROPOSED_NOT_ACTIVE` (14 Gate + 3 B1 skeleton; B2 authority/outbound nodes pending) and requires human approval.
+- Layered image is external integration with `EXTERNAL_RESOURCE_UNAVAILABLE`, not a core-gate pass or skip.
+
 ## Sanitized operational manifest
 
 This manifest contains operational identity only. It intentionally excludes credentials,

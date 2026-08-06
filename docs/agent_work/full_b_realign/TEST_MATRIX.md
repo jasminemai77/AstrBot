@@ -45,3 +45,12 @@
 | UNKNOWN fail-closed inventory | Generic plugin/action and malformed error surfaces remain hazards | BLOCKED until classified/denied |
 
 No runtime launch, live outbound, or Canary is permitted for B0/B1/B2.1 validation.
+
+## B2.4l proposal status
+
+The legacy B1 “42 passed” record is historical prose only and is marked
+`UNVERIFIABLE`. The proposed contract-based V2 suite is listed in
+`tests/manifests/b1_stable_suite_v2.txt` and mapped in
+`B1_V2_CONTRACT_MATRIX.md`; it is `PROPOSED_NOT_ACTIVE` and does not replace
+the legacy record until approved. Layered image remains an external plugin
+integration with unavailable version-controlled resources.
