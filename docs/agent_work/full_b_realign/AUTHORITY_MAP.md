@@ -61,3 +61,15 @@ marker still participates in USER_VISIBLE authorization, and
 `_global_outbound_action_checked` still bypasses nested transport checks. These
 items are migration targets only; this L2 slice did not change production
 authority.
+# B2.4g2c sender compatibility
+
+Pipeline reply sender modes are selected during Scheduler assembly:
+
+- `aiocqhttp` uses `INTERNAL` and its adapter-owned raw sender.
+- Explicitly listed non-aiocqhttp adapters use `LEGACY_COMPATIBILITY`, which
+  delegates to their existing public `event.send()` path.
+- Unknown adapter names fail during Scheduler construction; missing senders are
+  never inferred from runtime send failures.
+
+Legacy compatibility is temporary migration scaffolding, not a raw transport
+authority and not a fallback for aiocqhttp.
