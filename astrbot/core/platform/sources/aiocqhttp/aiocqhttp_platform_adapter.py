@@ -1,10 +1,15 @@
 import asyncio
+import hashlib
 import inspect
 import itertools
+import json
 import logging
+import os
+import secrets
 import time
 import uuid
 from collections.abc import Awaitable
+from contextvars import ContextVar
 from typing import Any, cast
 
 from aiocqhttp import CQHttp, Event
@@ -20,11 +25,175 @@ from astrbot.api.platform import (
     Platform,
     PlatformMetadata,
 )
-from astrbot.core.platform.astr_message_event import MessageSesion
+from astrbot.core.operations.gate_b_lite_one_shot import (
+    GATE_B_FIXED_REPLY,
+    GateBLiteOneShotAuthority,
+    gate_b_lite_enabled,
+)
+from astrbot.core.operations.global_outbound_deny import (
+    GlobalOutboundDenyPolicy,
+    OneBotActionCategory,
+    UnboundUserVisibleOutboundError,
+)
+from astrbot.core.platform.astr_message_event import (
+    MessageSesion,
+    get_agent_outbound_audit_hashes,
+    is_system_notification_outbound,
+)
 
 from ...register import register_platform_adapter
 from .aiocqhttp_message_event import *
 from .aiocqhttp_message_event import AiocqhttpMessageEvent
+
+_global_outbound_action_checked: ContextVar[bool] = ContextVar(
+    "global_outbound_action_checked", default=False
+)
+
+
+def _reject_unbound_user_visible_action(
+    category: OneBotActionCategory,
+    event_hash: str,
+    bundle_hash: str,
+) -> None:
+    """Fail closed before a user-event action can bypass response-bundle binding.
+
+    Args:
+        category: Final OneBot action classification.
+        event_hash: Task-local event audit hash, if the sender bound one.
+        bundle_hash: Task-local claimed response-bundle hash, if present.
+
+    Raises:
+        UnboundUserVisibleOutboundError: If a visible action lacks a user-event
+            response-bundle binding and is not an explicit system notification.
+    """
+
+    if (
+        category is OneBotActionCategory.USER_VISIBLE
+        and not is_system_notification_outbound()
+        and not (event_hash and bundle_hash)
+    ):
+        logger.warning(
+            "auxiliary_send_blocked=true network_call_performed=false "
+            "system_notification=false"
+        )
+        raise UnboundUserVisibleOutboundError()
+
+
+class _GuardedReverseWebsocket:
+    """Expose only policy-checked outbound writes for a reverse OneBot socket."""
+
+    __slots__ = ("_close", "_hash", "_matches", "_send")
+
+    def __init__(self, websocket, policy: GlobalOutboundDenyPolicy) -> None:
+        raw_send = websocket.send
+        raw_close = websocket.close
+
+        async def guarded_send(payload) -> None:
+            if _global_outbound_action_checked.get():
+                await raw_send(payload)
+                return
+            action = ""
+            frame = None
+            if isinstance(payload, str):
+                try:
+                    frame = json.loads(payload)
+                except (TypeError, ValueError):
+                    frame = None
+                if isinstance(frame, dict) and isinstance(frame.get("action"), str):
+                    action = frame["action"]
+            category = policy.authorize(
+                action, params=frame.get("params") if isinstance(frame, dict) else {}
+            )
+            event_hash, bundle_hash = get_agent_outbound_audit_hashes()
+            _reject_unbound_user_visible_action(category, event_hash, bundle_hash)
+            policy.record_network_send_call(category)
+            is_platform_send = category is OneBotActionCategory.USER_VISIBLE
+            if is_platform_send:
+                logger.info(
+                    "platform_send_attempted=true platform_send_succeeded=false "
+                    "network_call_performed=true platform_message_id_present=false "
+                    "platform_message_id_hash=NONE response_bundle_id_hash=%s "
+                    "event_id_hash=%s send_failure_type=NONE",
+                    bundle_hash or "NONE",
+                    event_hash or "NONE",
+                )
+            try:
+                await raw_send(payload)
+            except BaseException as exc:
+                policy.complete_one_shot_action(False)
+                if is_platform_send:
+                    logger.info(
+                        "platform_send_attempted=true platform_send_succeeded=false "
+                        "network_call_performed=true platform_message_id_present=false "
+                        "platform_message_id_hash=NONE response_bundle_id_hash=%s "
+                        "event_id_hash=%s send_failure_type=%s",
+                        bundle_hash or "NONE",
+                        event_hash or "NONE",
+                        type(exc).__name__,
+                    )
+                raise
+            policy.complete_one_shot_action(True)
+            if is_platform_send:
+                logger.info(
+                    "platform_send_attempted=true platform_send_succeeded=true "
+                    "network_call_performed=true platform_message_id_present=false "
+                    "platform_message_id_hash=NONE response_bundle_id_hash=%s "
+                    "event_id_hash=%s send_failure_type=NONE",
+                    bundle_hash or "NONE",
+                    event_hash or "NONE",
+                )
+
+        async def guarded_close(*args, **kwargs) -> None:
+            await raw_close(*args, **kwargs)
+
+        object.__setattr__(self, "_send", guarded_send)
+        object.__setattr__(self, "_close", guarded_close)
+        object.__setattr__(self, "_hash", hash(websocket))
+        object.__setattr__(self, "_matches", lambda other: websocket == other)
+
+    def __getattribute__(self, name: str):
+        """Expose only the controlled transport operations and identity hooks."""
+        if name in {"send", "close"}:
+            return object.__getattribute__(self, f"_{name}")
+        if name.startswith("_"):
+            raise AttributeError("raw reverse WebSocket access is not available")
+        return object.__getattribute__(self, name)
+
+    def __hash__(self) -> int:
+        """Preserve the wrapped socket's identity for reverse-event membership."""
+        return object.__getattribute__(self, "_hash")
+
+    def __eq__(self, other) -> bool:
+        """Match the raw current socket during the library's cleanup callbacks."""
+        return object.__getattribute__(self, "_matches")(other)
+
+
+class _GuardedReverseWebsocketClients(dict):
+    """Wrap every reverse API socket before library or plugin code can retrieve it."""
+
+    def __init__(self, policy: GlobalOutboundDenyPolicy) -> None:
+        super().__init__()
+        self._policy = policy
+
+    def __setitem__(self, key, value) -> None:
+        """Store a write-guarded socket while preserving normal mapping behavior."""
+        if not isinstance(value, _GuardedReverseWebsocket):
+            value = _GuardedReverseWebsocket(value, self._policy)
+        super().__setitem__(key, value)
+
+
+class _GuardedReverseWebsocketClientsSet(set):
+    """Wrap universal reverse-event sockets without exposing raw write capability."""
+
+    def __init__(self, policy: GlobalOutboundDenyPolicy) -> None:
+        super().__init__()
+        self._policy = policy
+
+    def add(self, element) -> None:
+        """Store a write-guarded socket while preserving membership semantics."""
+        if not isinstance(element, _GuardedReverseWebsocket):
+            element = _GuardedReverseWebsocket(element, self._policy)
+        super().add(element)
 
 
 @register_platform_adapter(
@@ -52,7 +221,7 @@ class AiocqhttpAdapter(Platform):
             support_streaming_message=False,
         )
 
-        self.bot = CQHttp(
+        self._bot = CQHttp(
             use_ws_reverse=True,
             import_name="aiocqhttp",
             api_timeout_sec=180,
@@ -61,50 +230,280 @@ class AiocqhttpAdapter(Platform):
             ),  # 以防旧版本配置不存在
         )
 
-        @self.bot.on_request()
+        self.gate_b_lite_authority = (
+            GateBLiteOneShotAuthority(secrets.token_urlsafe(32))
+            if gate_b_lite_enabled()
+            else None
+        )
+        self.global_outbound_deny_policy = GlobalOutboundDenyPolicy(
+            self.gate_b_lite_authority
+        )
+        guarded_api_clients = _GuardedReverseWebsocketClients(
+            self.global_outbound_deny_policy
+        )
+        guarded_event_clients = _GuardedReverseWebsocketClientsSet(
+            self.global_outbound_deny_policy
+        )
+        self._bot._wsr_api_clients = guarded_api_clients
+        self._bot._wsr_event_clients = guarded_event_clients
+        self._bot._api._wsr_api._api_clients = guarded_api_clients
+        self._bot._api._wsr_api._event_clients = guarded_event_clients
+        self._raw_onebot_api_call_action = self._bot._api.call_action
+
+        raw_wsr_call_action = self._bot._api._wsr_api.call_action
+        raw_http_call_action = self._bot._api._http_api.call_action
+
+        async def guarded_wsr_call_action(action: str, **params):
+            return await self._guarded_onebot_transport_call_action(
+                raw_wsr_call_action, action, **params
+            )
+
+        async def guarded_http_call_action(action: str, **params):
+            return await self._guarded_onebot_transport_call_action(
+                raw_http_call_action, action, **params
+            )
+
+        self._bot._api._wsr_api.call_action = guarded_wsr_call_action
+        self._bot._api._http_api.call_action = guarded_http_call_action
+        self.bot = self._bot
+
+        self.platform_only_inbound_transport_event_count = 0
+        self.platform_only_inbound_event_type_observed = False
+        self.platform_only_inbound_received_by_current_run = False
+        self.platform_only_inbound_timestamp_present = False
+
+        @self._bot.on_request()
         async def request(event: Event) -> None:
-            try:
-                abm = await self.convert_message(event)
-                if not abm:
-                    return
-                await self.handle_msg(abm)
-            except Exception as e:
-                logger.exception(f"Handle request message failed: {e}")
-                return
+            await self._handle_transport_event(
+                event, record_inbound=False, failure_label="request"
+            )
 
-        @self.bot.on_notice()
+        @self._bot.on_notice()
         async def notice(event: Event) -> None:
-            try:
-                abm = await self.convert_message(event)
-                if abm:
-                    await self.handle_msg(abm)
-            except Exception as e:
-                logger.exception(f"Handle notice message failed: {e}")
-                return
+            await self._handle_transport_event(
+                event, record_inbound=False, failure_label="notice"
+            )
 
-        @self.bot.on_message("group")
+        @self._bot.on_message("group")
         async def group(event: Event) -> None:
-            try:
-                abm = await self.convert_message(event)
-                if abm:
-                    await self.handle_msg(abm)
-            except Exception as e:
-                logger.exception(f"Handle group message failed: {e}")
-                return
+            await self._handle_transport_event(
+                event, record_inbound=True, failure_label="group"
+            )
 
-        @self.bot.on_message("private")
+        @self._bot.on_message("private")
         async def private(event: Event) -> None:
-            try:
-                abm = await self.convert_message(event)
-                if abm:
-                    await self.handle_msg(abm)
-            except Exception as e:
-                logger.exception(f"Handle private message failed: {e}")
-                return
+            await self._handle_transport_event(
+                event, record_inbound=True, failure_label="private"
+            )
 
-        @self.bot.on_websocket_connection
+        @self._bot.on_websocket_connection
         def on_websocket_connection(_) -> None:
             logger.info("aiocqhttp(OneBot v11) 适配器已连接。")
+
+    async def _guarded_onebot_api_call_action(self, action: str, **params):
+        """Apply the final global policy before any OneBot action reaches the client.
+
+        Args:
+            action: The requested OneBot action name.
+            **params: Opaque action parameters passed unchanged to normal mode.
+
+        Returns:
+            The unmodified result from the underlying OneBot client.
+
+        Raises:
+            GlobalOutboundDeniedError: When global denial blocks a side effect.
+        """
+        category = self.global_outbound_deny_policy.authorize(action, params=params)
+        event_hash, bundle_hash = get_agent_outbound_audit_hashes()
+        _reject_unbound_user_visible_action(category, event_hash, bundle_hash)
+        self.global_outbound_deny_policy.record_network_send_call(category)
+        is_platform_send = category is OneBotActionCategory.USER_VISIBLE
+        if is_platform_send:
+            logger.info(
+                "platform_send_attempted=true platform_send_succeeded=false "
+                "network_call_performed=true platform_message_id_present=false "
+                "platform_message_id_hash=NONE response_bundle_id_hash=%s "
+                "event_id_hash=%s send_failure_type=NONE",
+                bundle_hash or "NONE",
+                event_hash or "NONE",
+            )
+        token = _global_outbound_action_checked.set(True)
+        try:
+            result = await self._raw_onebot_api_call_action(action, **params)
+        except BaseException as exc:
+            self.global_outbound_deny_policy.complete_one_shot_action(False)
+            if is_platform_send:
+                logger.info(
+                    "platform_send_attempted=true platform_send_succeeded=false "
+                    "network_call_performed=true platform_message_id_present=false "
+                    "platform_message_id_hash=NONE response_bundle_id_hash=%s "
+                    "event_id_hash=%s send_failure_type=%s",
+                    bundle_hash or "NONE",
+                    event_hash or "NONE",
+                    type(exc).__name__,
+                )
+            raise
+        finally:
+            _global_outbound_action_checked.reset(token)
+        self.global_outbound_deny_policy.complete_one_shot_action(
+            not isinstance(result, dict) or result.get("status") in {None, "ok"}
+        )
+        data = result.get("data") if isinstance(result, dict) else None
+        message_id = str(data.get("message_id") or "") if isinstance(data, dict) else ""
+        succeeded = not isinstance(result, dict) or result.get("status") in {None, "ok"}
+        if is_platform_send:
+            logger.info(
+                "platform_send_attempted=true platform_send_succeeded=%s "
+                "network_call_performed=true platform_message_id_present=%s "
+                "platform_message_id_hash=%s response_bundle_id_hash=%s "
+                "event_id_hash=%s send_failure_type=NONE",
+                succeeded,
+                bool(message_id),
+                hashlib.sha256(message_id.encode("utf-8")).hexdigest()[:16]
+                if message_id
+                else "NONE",
+                bundle_hash or "NONE",
+                event_hash or "NONE",
+            )
+        return result
+
+    async def _guarded_onebot_transport_call_action(
+        self, raw_call_action, action: str, **params
+    ):
+        """Apply the policy at the final Action transport unless already checked.
+
+        Args:
+            raw_call_action: The unwrapped terminal Action transport callable.
+            action: The requested OneBot action name.
+            **params: Opaque action parameters passed unchanged to normal mode.
+
+        Returns:
+            The result returned by the terminal transport.
+        """
+
+        if _global_outbound_action_checked.get():
+            return await raw_call_action(action, **params)
+        category = self.global_outbound_deny_policy.authorize(action, params=params)
+        event_hash, bundle_hash = get_agent_outbound_audit_hashes()
+        _reject_unbound_user_visible_action(category, event_hash, bundle_hash)
+        self.global_outbound_deny_policy.record_network_send_call(category)
+        is_platform_send = category is OneBotActionCategory.USER_VISIBLE
+        if is_platform_send:
+            logger.info(
+                "platform_send_attempted=true platform_send_succeeded=false "
+                "network_call_performed=true platform_message_id_present=false "
+                "platform_message_id_hash=NONE response_bundle_id_hash=%s "
+                "event_id_hash=%s send_failure_type=NONE",
+                bundle_hash or "NONE",
+                event_hash or "NONE",
+            )
+        token = _global_outbound_action_checked.set(True)
+        try:
+            result = await raw_call_action(action, **params)
+        except BaseException as exc:
+            self.global_outbound_deny_policy.complete_one_shot_action(False)
+            if is_platform_send:
+                logger.info(
+                    "platform_send_attempted=true platform_send_succeeded=false "
+                    "network_call_performed=true platform_message_id_present=false "
+                    "platform_message_id_hash=NONE response_bundle_id_hash=%s "
+                    "event_id_hash=%s send_failure_type=%s",
+                    bundle_hash or "NONE",
+                    event_hash or "NONE",
+                    type(exc).__name__,
+                )
+            raise
+        finally:
+            _global_outbound_action_checked.reset(token)
+        succeeded = not isinstance(result, dict) or result.get("status") in {None, "ok"}
+        self.global_outbound_deny_policy.complete_one_shot_action(succeeded)
+        data = result.get("data") if isinstance(result, dict) else None
+        message_id = str(data.get("message_id") or "") if isinstance(data, dict) else ""
+        if is_platform_send:
+            logger.info(
+                "platform_send_attempted=true platform_send_succeeded=%s "
+                "network_call_performed=true platform_message_id_present=%s "
+                "platform_message_id_hash=%s response_bundle_id_hash=%s "
+                "event_id_hash=%s send_failure_type=NONE",
+                succeeded,
+                bool(message_id),
+                hashlib.sha256(message_id.encode("utf-8")).hexdigest()[:16]
+                if message_id
+                else "NONE",
+                bundle_hash or "NONE",
+                event_hash or "NONE",
+            )
+        return result
+
+    async def _handle_transport_event(
+        self, event: Event, *, record_inbound: bool, failure_label: str
+    ) -> None:
+        """Handle an inbound transport event without changing normal mode behavior.
+
+        Args:
+            event: The OneBot event supplied by the adapter transport.
+            record_inbound: Whether this callback represents an inbound user message.
+            failure_label: The legacy callback label used for normal-mode logging.
+        """
+        if await self._handle_gate_b_lite_one_shot(event):
+            return
+        if os.environ.get("ASTRBOT_BASE_RUNTIME_PLATFORM_ONLY", "").strip() == "1":
+            if record_inbound:
+                self.platform_only_inbound_transport_event_count += 1
+                self.platform_only_inbound_event_type_observed = True
+                self.platform_only_inbound_received_by_current_run = True
+                self.platform_only_inbound_timestamp_present = True
+                logger.info(
+                    "platform_only_inbound_transport_event count=%s "
+                    "event_type_present=true received_by_current_run=true "
+                    "timestamp_present=true",
+                    self.platform_only_inbound_transport_event_count,
+                )
+            return
+
+        try:
+            abm = await self.convert_message(event)
+            if abm:
+                await self.handle_msg(abm)
+        except Exception as e:
+            logger.exception(f"Handle {failure_label} message failed: {e}")
+
+    async def _handle_gate_b_lite_one_shot(self, event: Event) -> bool:
+        """Reply only once to the first qualifying event through the final policy.
+
+        Args:
+            event: The current raw aiocqhttp transport event.
+
+        Returns:
+            Whether Gate B Lite owns this event and suppresses ordinary dispatch.
+        """
+
+        authority = self.gate_b_lite_authority
+        if authority is None:
+            return False
+        with authority.bind_first_qualifying_event(event) as owns_event:
+            if not owns_event:
+                return False
+            try:
+                if event.get("message_type") == "group":
+                    await self._bot.send_group_msg(
+                        group_id=int(event["group_id"]),
+                        message=[
+                            {"type": "text", "data": {"text": GATE_B_FIXED_REPLY}}
+                        ],
+                    )
+                else:
+                    await self._bot.send_private_msg(
+                        user_id=int(event["user_id"]),
+                        message=[
+                            {"type": "text", "data": {"text": GATE_B_FIXED_REPLY}}
+                        ],
+                    )
+            except BaseException:
+                logger.warning("gate_b_lite_one_shot=FAILED_NO_RETRY")
+            else:
+                logger.info("gate_b_lite_one_shot=COMPLETED")
+            return True
 
     async def send_by_session(
         self,
@@ -233,7 +632,7 @@ class AiocqhttpAdapter(Platform):
             err = f"aiocqhttp: 无法识别的消息类型: {event.message!s}，此条消息将被忽略。如果您在使用 go-cqhttp，请将其配置文件中的 message.post-format 更改为 array。"
             logger.critical(err)
             try:
-                await self.bot.send(event, err)
+                await self._bot.send(event, err)
             except BaseException as e:
                 logger.error(f"回复消息失败: {e}")
             raise ValueError(err)
@@ -269,14 +668,14 @@ class AiocqhttpAdapter(Platform):
                             # Napcat
                             ret = None
                             if abm.type == MessageType.GROUP_MESSAGE:
-                                ret = await self.bot.call_action(
+                                ret = await self._bot.call_action(
                                     action="get_group_file_url",
                                     file_id=event.message[0]["data"]["file_id"],
                                     group_id=event.group_id,
                                     **routing_params,
                                 )
                             elif abm.type == MessageType.FRIEND_MESSAGE:
-                                ret = await self.bot.call_action(
+                                ret = await self._bot.call_action(
                                     action="get_private_file_url",
                                     file_id=event.message[0]["data"]["file_id"],
                                     **routing_params,
@@ -307,7 +706,7 @@ class AiocqhttpAdapter(Platform):
                         abm.message.append(a)
                     else:
                         try:
-                            reply_event_data = await self.bot.call_action(
+                            reply_event_data = await self._bot.call_action(
                                 action="get_msg",
                                 message_id=int(m["data"]["id"]),
                                 **routing_params,
@@ -352,7 +751,7 @@ class AiocqhttpAdapter(Platform):
                             abm.message.append(At(qq="all", name="全体成员"))
                             continue
 
-                        at_info = await self.bot.call_action(
+                        at_info = await self._bot.call_action(
                             action="get_group_member_info",
                             group_id=event.group_id,
                             user_id=int(m["data"]["qq"]),
@@ -362,7 +761,7 @@ class AiocqhttpAdapter(Platform):
                         if at_info:
                             nickname = at_info.get("card", "")
                             if nickname == "":
-                                at_info = await self.bot.call_action(
+                                at_info = await self._bot.call_action(
                                     action="get_stranger_info",
                                     user_id=int(m["data"]["qq"]),
                                     no_cache=False,
@@ -464,7 +863,7 @@ class AiocqhttpAdapter(Platform):
             self.host = "0.0.0.0"
             self.port = 6199
 
-        coro = self.bot.run_task(
+        coro = self._bot.run_task(
             host=self.host,
             port=int(self.port),
             shutdown_trigger=self.shutdown_trigger_placeholder,
@@ -482,8 +881,8 @@ class AiocqhttpAdapter(Platform):
         await self._close_reverse_ws_connections()
 
     async def _close_reverse_ws_connections(self) -> None:
-        api_clients = getattr(self.bot, "_wsr_api_clients", None)
-        event_clients = getattr(self.bot, "_wsr_event_clients", None)
+        api_clients = getattr(self._bot, "_wsr_api_clients", None)
+        event_clients = getattr(self._bot, "_wsr_event_clients", None)
 
         ws_clients: set[Any] = set()
         if isinstance(api_clients, dict):

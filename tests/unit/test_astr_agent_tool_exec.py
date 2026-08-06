@@ -8,7 +8,7 @@ from astrbot.core.agent.handoff import HandoffTool
 from astrbot.core.agent.run_context import ContextWrapper
 from astrbot.core.agent.tool import FunctionTool, ToolOutcome
 from astrbot.core.astr_agent_tool_exec import FunctionToolExecutor
-from astrbot.core.message.components import Image
+from astrbot.core.message.components import Image, Plain
 from astrbot.core.provider.func_tool_manager import (
     FunctionToolManager,
     _PermissionGuardedTool,
@@ -51,6 +51,114 @@ def _build_run_context(message_components: list[object] | None = None):
 
 
 @pytest.mark.asyncio
+async def test_background_call_tool_result_has_structured_submission(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    submitted_job = SimpleNamespace(
+        job_id="job-structured-signal",
+        status=SimpleNamespace(value="QUEUED"),
+    )
+
+    class _Manager:
+        async def submit(self, **kwargs):
+            assert callable(kwargs["runner"])
+            assert callable(kwargs["on_complete"])
+            return submitted_job
+
+    monkeypatch.setattr(
+        "astrbot.core.astr_agent_tool_exec.get_agent_job_manager", lambda: _Manager()
+    )
+
+    async def handler(event):
+        del event
+        return "eventual result"
+
+    tool = FunctionTool(
+        name="structured_background",
+        description="Structured background submission test.",
+        parameters={"type": "object", "properties": {}},
+        handler=handler,
+        is_background_task=True,
+    )
+    results = [
+        item async for item in FunctionToolExecutor.execute(tool, _build_run_context())
+    ]
+
+    assert len(results) == 1
+    result = results[0]
+    assert isinstance(result, mcp.types.CallToolResult)
+    assert result.structuredContent == {
+        "kind": "background_job_submission",
+        "background_submission": True,
+        "job_id": submitted_job.job_id,
+        "job_status": "queued",
+    }
+    visible_text = "\n".join(item.text for item in result.content if item.text)
+    assert f"job_id={submitted_job.job_id}." in visible_text
+    assert "agent_job_status" in visible_text
+    assert "agent_job_result" in visible_text
+    assert "completed" not in visible_text.lower()
+    assert "finished" not in visible_text.lower()
+    assert "succeeded" not in visible_text.lower()
+
+
+@pytest.mark.asyncio
+async def test_non_background_result_has_no_submission_signal() -> None:
+    async def handler(event):
+        del event
+        return "ordinary result"
+
+    tool = FunctionTool(
+        name="ordinary_tool",
+        description="Ordinary tool result test.",
+        parameters={"type": "object", "properties": {}},
+        handler=handler,
+    )
+    outcomes = [
+        item async for item in FunctionToolExecutor.execute(tool, _build_run_context())
+    ]
+
+    assert len(outcomes) == 1
+    assert isinstance(outcomes[0], ToolOutcome)
+    assert outcomes[0].structured_content is None
+    assert outcomes[0].result is not None
+    assert outcomes[0].result.structuredContent is None
+
+
+@pytest.mark.asyncio
+async def test_background_submit_failure_has_no_fake_signal(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class _FailingManager:
+        async def submit(self, **kwargs):
+            del kwargs
+            raise RuntimeError("submission rejected")
+
+    monkeypatch.setattr(
+        "astrbot.core.astr_agent_tool_exec.get_agent_job_manager",
+        lambda: _FailingManager(),
+    )
+
+    async def handler(event):
+        del event
+        return "must not run"
+
+    tool = FunctionTool(
+        name="rejected_background",
+        description="Rejected background submission test.",
+        parameters={"type": "object", "properties": {}},
+        handler=handler,
+        is_background_task=True,
+    )
+
+    with pytest.raises(RuntimeError, match="submission rejected"):
+        _ = [
+            item
+            async for item in FunctionToolExecutor.execute(tool, _build_run_context())
+        ]
+
+
+@pytest.mark.asyncio
 async def test_local_tool_none_is_empty_without_verified_send() -> None:
     async def empty_tool(event):
         return None
@@ -75,7 +183,7 @@ async def test_local_tool_none_is_empty_without_verified_send() -> None:
 
 
 @pytest.mark.asyncio
-async def test_local_tool_none_is_direct_sent_only_after_verified_send() -> None:
+async def test_local_tool_none_direct_send_marker_is_explicitly_out_of_scope() -> None:
     async def direct_tool(event):
         event._send_oper_count += 1
         return None
@@ -94,8 +202,48 @@ async def test_local_tool_none_is_direct_sent_only_after_verified_send() -> None
 
     assert len(outcomes) == 1
     assert isinstance(outcomes[0], ToolOutcome)
-    assert outcomes[0].status == "direct_sent"
-    assert outcomes[0].terminal is True
+    assert outcomes[0].status == "empty"
+    assert outcomes[0].terminal is False
+    assert outcomes[0].error_code == "OUT_OF_SCOPE_DIRECT"
+
+
+@pytest.mark.asyncio
+async def test_unbound_direct_result_is_out_of_scope_without_send() -> None:
+    class _UnboundDirectResultEvent(_DummyEvent):
+        def __init__(self) -> None:
+            super().__init__()
+            self.send_calls = 0
+
+        def get_result(self):
+            return SimpleNamespace(chain=[Plain("unbound")])
+
+        def build_terminal_delivery_request(self, _chain):
+            return None
+
+        async def send(self, _chain) -> None:
+            self.send_calls += 1
+
+    async def direct_result_tool(event):
+        del event
+        return None
+
+    event = _UnboundDirectResultEvent()
+    run_context = ContextWrapper(context=SimpleNamespace(event=event, context=None))
+    tool = FunctionTool(
+        name="unbound_direct_result",
+        description="Produces an unbound direct result.",
+        parameters={"type": "object", "properties": {}},
+        handler=direct_result_tool,
+    )
+
+    outcomes = [
+        item async for item in FunctionToolExecutor._execute_local(tool, run_context)
+    ]
+
+    assert len(outcomes) == 1
+    assert outcomes[0].status == "empty"
+    assert outcomes[0].error_code == "OUT_OF_SCOPE_DIRECT"
+    assert event.send_calls == 0
 
 
 @pytest.mark.asyncio

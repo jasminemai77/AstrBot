@@ -11,6 +11,8 @@ class:
 """
 
 import asyncio
+import hashlib
+import re
 from asyncio import Queue
 
 from astrbot.core import logger
@@ -70,12 +72,19 @@ class EventBus:
 
         """
         # 如果有发送者名称: [平台名] 发送者名称/发送者ID: 消息概要
+        message_outline = event.get_message_outline()
+        marker_match = re.search(r"\[MEM-R[A-Z0-9_-]*\]", message_outline or "", re.IGNORECASE)
+        if marker_match:
+            message_outline = (
+                f"marker_hash={hashlib.sha256(marker_match.group(0).encode('utf-8')).hexdigest()[:16]} "
+                f"message_length={len(message_outline)}"
+            )
         if event.get_sender_name():
             logger.info(
-                f"[{conf_name}] [{event.get_platform_id()}({event.get_platform_name()})] {event.get_sender_name()}/{event.get_sender_id()}: {event.get_message_outline()}",
+                f"[{conf_name}] [{event.get_platform_id()}({event.get_platform_name()})] {event.get_sender_name()}/{event.get_sender_id()}: {message_outline}",
             )
         # 没有发送者名称: [平台名] 发送者ID: 消息概要
         else:
             logger.info(
-                f"[{conf_name}] [{event.get_platform_id()}({event.get_platform_name()})] {event.get_sender_id()}: {event.get_message_outline()}",
+                f"[{conf_name}] [{event.get_platform_id()}({event.get_platform_name()})] {event.get_sender_id()}: {message_outline}",
             )

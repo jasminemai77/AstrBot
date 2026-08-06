@@ -1,0 +1,5 @@
+name: astrbot_plugin_semantic_router
+desc: 语义路由插件：识别自然语言意图并调用已加载插件功能，默认支持自动点歌。
+version: v0.1.0
+author: Mai
+repo: ""

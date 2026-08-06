@@ -16,9 +16,43 @@ import mcp
 from astrbot import logger
 
 from .evidence_store import get_agent_evidence_store
+from .memory_pipeline_trace import object_hash as memory_trace_object_hash
+from .memory_pipeline_trace import record as memory_trace_record
 from .run_context import ContextWrapper
 from .supervisor import completion_check_for_tool
 from .tool import FunctionTool, ToolOutcome
+
+
+@dataclass(frozen=True, slots=True)
+class RunIdentity:
+    """Complete identity of an Agent run that owns tool attempts.
+
+    Args:
+        trace_id: Stable trace identifier shared by the run and its attempts.
+        run_id: Opaque run identifier within the runtime instance.
+        runtime_instance_id: Runtime process identity that owns the run.
+
+    Raises:
+        ValueError: If any identity field is empty after trimming.
+    """
+
+    trace_id: str
+    run_id: str
+    runtime_instance_id: str
+
+    def __post_init__(self) -> None:
+        trace_id = str(self.trace_id).strip()
+        run_id = str(self.run_id).strip()
+        runtime_instance_id = str(self.runtime_instance_id).strip()
+        if not trace_id:
+            raise ValueError("trace_id must be non-empty")
+        if not run_id:
+            raise ValueError("run_id must be non-empty")
+        if not runtime_instance_id:
+            raise ValueError("runtime_instance_id must be non-empty")
+        object.__setattr__(self, "trace_id", trace_id)
+        object.__setattr__(self, "run_id", run_id)
+        object.__setattr__(self, "runtime_instance_id", runtime_instance_id)
 
 
 @dataclass(slots=True)
@@ -220,6 +254,11 @@ class ToolGateway:
         )
 
     @staticmethod
+    def describe_by_name(name: str) -> ToolDescriptor:
+        """Build a descriptor from a tool name for contract gate checks."""
+        return ToolDescriptor(name=name, active=True)
+
+    @staticmethod
     def validate_arguments(
         tool: FunctionTool, arguments: dict[str, Any]
     ) -> dict[str, Any]:
@@ -257,26 +296,32 @@ class ToolGateway:
     @staticmethod
     def _normalize(value: Any) -> ToolOutcome:
         if isinstance(value, ToolOutcome):
-            return value
-        if isinstance(value, mcp.types.CallToolResult):
+            outcome = value
+        elif isinstance(value, mcp.types.CallToolResult):
             has_content = bool(value.content or value.structuredContent)
-            return ToolOutcome(
+            outcome = ToolOutcome(
                 status=(
                     "failed" if value.isError else "success" if has_content else "empty"
                 ),
                 result=value,
                 retryable=bool(value.isError or not has_content),
-                error_code="mcp_error"
-                if value.isError
-                else ""
-                if has_content
-                else "empty_result",
+                error_code=(
+                    "mcp_error"
+                    if value.isError
+                    else ""
+                    if has_content
+                    else "empty_result"
+                ),
+                result_status=(
+                    "invalid" if value.isError else "valid" if has_content else "empty"
+                ),
             )
-        if value is None:
-            return ToolOutcome(
+        elif value is None:
+            outcome = ToolOutcome(
                 status="empty",
                 retryable=True,
                 error_code="empty_result",
+                result_status="empty",
                 diagnostics="Tool returned no value.",
                 result=mcp.types.CallToolResult(
                     content=[
@@ -288,20 +333,90 @@ class ToolGateway:
                     isError=True,
                 ),
             )
-        text = str(value).strip()
-        return ToolOutcome(
-            status="success" if text else "empty",
-            retryable=not bool(text),
-            error_code="" if text else "empty_result",
-            result=mcp.types.CallToolResult(
-                content=[
-                    mcp.types.TextContent(
-                        type="text", text=text or "error: empty result"
-                    )
-                ],
-                isError=not bool(text),
+        else:
+            text = str(value).strip()
+            outcome = ToolOutcome(
+                status="success" if text else "empty",
+                retryable=not bool(text),
+                error_code="" if text else "empty_result",
+                result_status="valid" if text else "empty",
+                result=mcp.types.CallToolResult(
+                    content=[
+                        mcp.types.TextContent(
+                            type="text", text=text or "error: empty result"
+                        )
+                    ],
+                    isError=not bool(text),
+                ),
+            )
+        if outcome.result is not None:
+            outcome.content = "\n".join(
+                str(getattr(item, "text", "") or "")
+                for item in outcome.result.content
+                if getattr(item, "text", None)
+            )[:65536]
+            # Preserve typed payloads supplied by local handlers. The display
+            # CallToolResult may intentionally expose only a public summary.
+            if outcome.structured_content is None:
+                outcome.structured_content = outcome.result.structuredContent
+        outcome.classify_result()
+        return outcome
+
+    @classmethod
+    async def execute_resolved_tool_call(
+        cls,
+        *,
+        executor: Callable[..., AsyncGenerator[Any, None]],
+        resolved_call: Any,
+        run_context: ContextWrapper[Any],
+        run_identity: RunIdentity,
+    ) -> ToolOutcome:
+        """Execute one already-resolved tool without another name lookup.
+
+        Args:
+            executor: Production executor callback.
+            resolved_call: Object exposing the selected tool and its arguments.
+            run_context: Authenticated execution context.
+            run_identity: Identity of the owning Agent run.
+
+        Returns:
+            The terminal normalized outcome for the exact selected tool.
+
+        Raises:
+            RuntimeError: If the resolved call lacks a tool or no outcome is produced.
+        """
+
+        tool = getattr(resolved_call, "tool", None)
+        if tool is None:
+            raise RuntimeError("RESOLVED_GATEWAY_ENTRY_NOT_REACHED")
+        arguments = getattr(resolved_call, "arguments", None)
+        if not isinstance(arguments, dict):
+            raise RuntimeError("RESOLVED_GATEWAY_ENTRY_NOT_REACHED")
+        final: ToolOutcome | None = None
+        async for outcome in cls.invoke(
+            executor,
+            tool,
+            run_context,
+            run_identity=run_identity,
+            **arguments,
+        ):
+            final = outcome
+        if final is None:
+            raise RuntimeError("RESOLVED_GATEWAY_ENTRY_NOT_REACHED")
+        event = getattr(getattr(run_context, "context", None), "event", None)
+        memory_trace_record(
+            event,
+            "GATEWAY_RESULT",
+            gateway_authoritative_result_type=(
+                type(final.structured_content).__name__
+                if final.structured_content is not None
+                else "MISSING"
+            ),
+            gateway_display_result_type=(
+                type(final.result).__name__ if final.result is not None else "MISSING"
             ),
         )
+        return final
 
     @classmethod
     async def invoke(
@@ -309,6 +424,9 @@ class ToolGateway:
         executor: Callable[..., AsyncGenerator[Any, None]],
         tool: FunctionTool,
         run_context: ContextWrapper[Any],
+        *,
+        run_identity: RunIdentity | None = None,
+        standalone: bool = False,
         **arguments: Any,
     ) -> AsyncGenerator[ToolOutcome, None]:
         """Invoke one tool through validation, tracing and result normalization.
@@ -317,203 +435,284 @@ class ToolGateway:
             executor: Existing executor callback for compatibility with AstrBot.
             tool: Registered tool to execute.
             run_context: Authenticated Agent execution context.
+            run_identity: Complete identity of an externally owned parent run.
+            standalone: Whether Gateway must create and own a fallback run.
             **arguments: Model-provided tool arguments.
 
         Yields:
-            Normalized outcomes. Empty and failed outcomes remain visible to the Agent.
+            One normalized terminal outcome after evidence and Attempt finalization.
+
+        Raises:
+            asyncio.CancelledError: If the invocation is cancelled after its
+                Attempt has been finalized.
+            ValueError: If neither a complete identity nor standalone mode is used.
         """
 
         event = getattr(getattr(run_context, "context", None), "event", None)
-        trace_id = ""
-        if event is not None and hasattr(event, "get_extra"):
-            trace_id = str(event.get_extra("agent_trace_id") or "")
-        if not trace_id:
-            trace_id = f"trace-{uuid.uuid4().hex}"
-            if event is not None and hasattr(event, "set_extra"):
-                event.set_extra("agent_trace_id", trace_id)
+        is_memory_tool = str(getattr(tool, "name", "")) in {
+            "save_memory",
+            "search_memory",
+        }
+        if is_memory_tool:
+            memory_trace_record(
+                event,
+                "GATEWAY_ENTERED",
+                gateway_input_tool_hash=memory_trace_object_hash(event, tool),
+                gateway_receives_tool_object=True,
+                _increment="gateway_invocation_count",
+            )
         store = get_agent_evidence_store()
-        trace_started = bool(
-            event is not None
-            and hasattr(event, "get_extra")
-            and event.get_extra("agent_trace_started", False)
-        )
-        if not trace_started:
-            store.start_run(
-                trace_id=trace_id,
-                session_id=str(getattr(event, "unified_msg_origin", "unknown")),
-                principal_id=str(getattr(event, "get_sender_id", lambda: "unknown")()),
+        owned_run = False
+        if run_identity is None:
+            if not standalone:
+                raise ValueError(
+                    "run_identity is required unless standalone mode is explicit"
+                )
+            runtime_metadata = store.build_runtime_metadata()
+            run_identity = RunIdentity(
+                trace_id=f"trace-{uuid.uuid4().hex}",
+                run_id=f"run-{uuid.uuid4().hex}",
+                runtime_instance_id=runtime_metadata["runtime_instance_id"],
+            )
+            owned_run = store.start_run(
+                trace_id=run_identity.trace_id,
+                run_id=run_identity.run_id,
+                runtime_instance_id=run_identity.runtime_instance_id,
+                session_id=str(getattr(event, "unified_msg_origin", "standalone")),
+                principal_id=str(
+                    getattr(event, "get_sender_id", lambda: "standalone")()
+                ),
                 goal=str(getattr(event, "message_str", ""))[:4000],
                 route="tool",
             )
-            if event is not None and hasattr(event, "set_extra"):
-                event.set_extra("agent_trace_started", True)
-        attempt_id = store.start_attempt(
-            trace_id=trace_id,
-            tool_name=tool.name,
-            tool_version=str(getattr(tool, "version", "unknown") or "unknown"),
-            arguments=arguments,
-        )
+            if not owned_run:
+                raise RuntimeError("failed to create standalone AgentRun")
+
+        trace_id = run_identity.trace_id
+        run_id = run_identity.run_id
+        runtime_instance_id = run_identity.runtime_instance_id
+        try:
+            attempt_id = store.start_attempt(
+                trace_id=trace_id,
+                run_id=run_id,
+                runtime_instance_id=runtime_instance_id,
+                tool_name=tool.name,
+                tool_version=str(getattr(tool, "version", "unknown") or "unknown"),
+                arguments=arguments,
+            )
+        except Exception:
+            if owned_run:
+                store.cancel_run(trace_id, reason="attempt_start_failed")
+            raise
+
         store.update_phase(trace_id, "RUNNING_TOOL")
-        final: ToolOutcome | None = None
         arguments_hash = store._hash(arguments)
         started_monotonic = time.monotonic()
+        final: ToolOutcome | None = None
+        cancelled_error: asyncio.CancelledError | None = None
+
         try:
-            try:
-                valid_arguments = cls.validate_arguments(tool, arguments)
-            except ToolContractError as exc:
+            if not bool(getattr(tool, "active", True)):
                 final = ToolOutcome(
                     status="failed",
+                    result_status="unavailable",
                     retryable=False,
-                    error_code="invalid_arguments",
-                    diagnostics=str(exc)[:1000],
+                    error_code="tool_unavailable",
+                    diagnostics="The requested tool is not registered or active.",
                     result=mcp.types.CallToolResult(
                         content=[
-                            mcp.types.TextContent(type="text", text=f"error: {exc}")
+                            mcp.types.TextContent(
+                                type="text",
+                                text="error: requested tool is unavailable",
+                            )
                         ],
                         isError=True,
                     ),
                 )
-                yield final
-                return
-            event = getattr(getattr(run_context, "context", None), "event", None)
-            session_id = str(getattr(event, "unified_msg_origin", "") or "")
-            timeout = float(getattr(run_context, "tool_call_timeout", 120) or 120)
-            timeout = min(
-                max(0.1, timeout),
-                max(
-                    0.1,
-                    min(float(getattr(tool, "timeout_seconds", 120.0) or 120.0), 120.0),
-                ),
-            )
-
-            # A model can accidentally repeat an identical call forever. Keep the
-            # guard scoped to the current event/run so separate requests are not
-            # affected by one another.
-            arguments_hash = store._hash(valid_arguments)
-            if event is not None and hasattr(event, "get_extra"):
-                call_counts = event.get_extra("agent_tool_call_counts", {})
-                if not isinstance(call_counts, dict):
-                    call_counts = {}
-                call_key = f"{tool.name}:{arguments_hash}"
-                current_count = int(call_counts.get(call_key, 0) or 0)
-                breaker_open = cls.scheduler._breakers.get(tool.name, 0.0) > time.time()
-                if current_count >= 2 and not breaker_open:
+            else:
+                try:
+                    valid_arguments = cls.validate_arguments(tool, arguments)
+                except ToolContractError as exc:
                     final = ToolOutcome(
                         status="failed",
+                        result_status="invalid",
                         retryable=False,
-                        error_code="repeated_tool_call",
-                        diagnostics="The same tool and arguments were already attempted twice.",
+                        error_code="invalid_arguments",
+                        diagnostics=str(exc)[:1000],
+                        result=mcp.types.CallToolResult(
+                            content=[
+                                mcp.types.TextContent(type="text", text=f"error: {exc}")
+                            ],
+                            isError=True,
+                        ),
+                    )
+
+            if final is None:
+                session_id = str(getattr(event, "unified_msg_origin", "") or "")
+                timeout = float(getattr(run_context, "tool_call_timeout", 120) or 120)
+                timeout = min(
+                    max(0.1, timeout),
+                    max(
+                        0.1,
+                        min(
+                            float(getattr(tool, "timeout_seconds", 120.0) or 120.0),
+                            120.0,
+                        ),
+                    ),
+                )
+                arguments_hash = store._hash(valid_arguments)
+                if event is not None and hasattr(event, "get_extra"):
+                    call_counts = event.get_extra("agent_tool_call_counts", {})
+                    if not isinstance(call_counts, dict):
+                        call_counts = {}
+                    call_key = f"{tool.name}:{arguments_hash}"
+                    current_count = int(call_counts.get(call_key, 0) or 0)
+                    breaker_open = (
+                        cls.scheduler._breakers.get(tool.name, 0.0) > time.time()
+                    )
+                    if current_count >= 2 and not breaker_open:
+                        final = ToolOutcome(
+                            status="failed",
+                            result_status="invalid",
+                            retryable=False,
+                            error_code="repeated_tool_call",
+                            diagnostics=(
+                                "The same tool and arguments were already attempted twice."
+                            ),
+                            result=mcp.types.CallToolResult(
+                                content=[
+                                    mcp.types.TextContent(
+                                        type="text",
+                                        text=(
+                                            "error: repeated identical tool call blocked"
+                                        ),
+                                    )
+                                ],
+                                isError=True,
+                            ),
+                        )
+                    else:
+                        call_counts[call_key] = current_count + 1
+                        event.set_extra("agent_tool_call_counts", call_counts)
+
+            if final is None:
+                try:
+                    async with cls.scheduler.lease(tool, session_id, timeout):
+                        yielded = False
+                        async with asyncio.timeout(timeout):
+                            stream = executor(tool, run_context, **valid_arguments)
+                            if inspect.isawaitable(stream):
+                                stream = await stream
+                            async for raw in stream:
+                                yielded = True
+                                outcome = cls._normalize(raw)
+                                if is_memory_tool:
+                                    memory_trace_record(
+                                        event,
+                                        "GATEWAY_AUTHORITATIVE_DISPLAY_SEPARATED",
+                                        gateway_authoritative_result_type=(
+                                            type(outcome.structured_content).__name__
+                                            if outcome.structured_content is not None
+                                            else "MISSING"
+                                        ),
+                                        gateway_display_result_type=(
+                                            type(outcome.result).__name__
+                                            if outcome.result is not None
+                                            else "MISSING"
+                                        ),
+                                    )
+                                if (
+                                    outcome.status == "success"
+                                    and outcome.result is not None
+                                    and getattr(tool, "output_schema", None)
+                                    and outcome.result.structuredContent is not None
+                                ):
+                                    try:
+                                        jsonschema.validate(
+                                            outcome.result.structuredContent,
+                                            tool.output_schema,
+                                            cls=jsonschema.Draft202012Validator,
+                                        )
+                                    except jsonschema.ValidationError as exc:
+                                        outcome = ToolOutcome(
+                                            status="failed",
+                                            result_status="invalid",
+                                            retryable=bool(
+                                                getattr(tool, "read_only", False)
+                                            ),
+                                            error_code="invalid_output",
+                                            diagnostics=str(exc)[:1000],
+                                            result=mcp.types.CallToolResult(
+                                                content=[
+                                                    mcp.types.TextContent(
+                                                        type="text",
+                                                        text=(
+                                                            "error: tool output did not "
+                                                            "match its schema"
+                                                        ),
+                                                    )
+                                                ],
+                                                isError=True,
+                                            ),
+                                        )
+                                final = outcome
+                        if not yielded:
+                            final = cls._normalize(None)
+                except RuntimeError as exc:
+                    if str(exc) != "tool_circuit_open":
+                        raise
+                    final = ToolOutcome(
+                        status="failed",
+                        result_status="unavailable",
+                        retryable=False,
+                        error_code="tool_circuit_open",
+                        diagnostics=(
+                            "Tool is temporarily paused after repeated failures."
+                        ),
                         result=mcp.types.CallToolResult(
                             content=[
                                 mcp.types.TextContent(
                                     type="text",
-                                    text="error: repeated identical tool call blocked",
+                                    text=(
+                                        "error: tool temporarily paused after repeated "
+                                        "failures"
+                                    ),
                                 )
                             ],
                             isError=True,
                         ),
                     )
-                    yield final
-                    return
-                call_counts[call_key] = current_count + 1
-                event.set_extra("agent_tool_call_counts", call_counts)
-            try:
-                async with cls.scheduler.lease(tool, session_id, timeout):
-                    yielded = False
-                    # Keep executor creation, any awaitable returned by the
-                    # executor, and generator iteration inside one watchdog.
-                    # Some legacy executors await an internal queue before
-                    # returning their async generator; placing only iteration
-                    # under the timeout leaves that queue unbounded.
-                    async with asyncio.timeout(timeout):
-                        stream = executor(tool, run_context, **valid_arguments)
-                        if inspect.isawaitable(stream):
-                            stream = await stream
-                        async for raw in stream:
-                            yielded = True
-                            outcome = cls._normalize(raw)
-                            if (
-                                outcome.status == "success"
-                                and outcome.result is not None
-                                and getattr(tool, "output_schema", None)
-                                and outcome.result.structuredContent is not None
-                            ):
-                                try:
-                                    jsonschema.validate(
-                                        outcome.result.structuredContent,
-                                        tool.output_schema,
-                                        cls=jsonschema.Draft202012Validator,
-                                    )
-                                except jsonschema.ValidationError as exc:
-                                    outcome = ToolOutcome(
-                                        status="failed",
-                                        retryable=bool(
-                                            getattr(tool, "read_only", False)
-                                        ),
-                                        error_code="invalid_output",
-                                        diagnostics=str(exc)[:1000],
-                                        result=mcp.types.CallToolResult(
-                                            content=[
-                                                mcp.types.TextContent(
-                                                    type="text",
-                                                    text="error: tool output did not match its schema",
-                                                )
-                                            ],
-                                            isError=True,
-                                        ),
-                                    )
-                            final = outcome
-                            yield outcome
-                    if not yielded:
-                        final = cls._normalize(None)
-                        yield final
-            except RuntimeError as exc:
-                if str(exc) != "tool_circuit_open":
-                    raise
-                final = ToolOutcome(
-                    status="failed",
-                    retryable=False,
-                    error_code="tool_circuit_open",
-                    diagnostics="Tool is temporarily paused after repeated failures.",
-                    result=mcp.types.CallToolResult(
-                        content=[
-                            mcp.types.TextContent(
-                                type="text",
-                                text="error: tool temporarily paused after repeated failures",
-                            )
-                        ],
-                        isError=True,
-                    ),
-                )
-                yield final
-            except asyncio.TimeoutError:
-                final = ToolOutcome(
-                    status="timeout",
-                    retryable=bool(getattr(tool, "read_only", False)),
-                    error_code="tool_timeout",
-                    diagnostics="Tool exceeded its queue or execution deadline.",
-                    result=mcp.types.CallToolResult(
-                        content=[
-                            mcp.types.TextContent(
-                                type="text", text="error: tool queue/execution timeout"
-                            )
-                        ],
-                        isError=True,
-                    ),
-                )
-                yield final
-        except asyncio.CancelledError:
+                except asyncio.TimeoutError:
+                    final = ToolOutcome(
+                        status="timeout",
+                        result_status="invalid",
+                        retryable=bool(getattr(tool, "read_only", False)),
+                        error_code="tool_timeout",
+                        diagnostics="Tool exceeded its queue or execution deadline.",
+                        result=mcp.types.CallToolResult(
+                            content=[
+                                mcp.types.TextContent(
+                                    type="text",
+                                    text="error: tool queue/execution timeout",
+                                )
+                            ],
+                            isError=True,
+                        ),
+                    )
+        except asyncio.CancelledError as exc:
             final = ToolOutcome(
                 status="cancelled",
+                result_status="invalid",
                 retryable=False,
                 error_code="cancelled",
                 diagnostics="Tool invocation cancelled.",
             )
-            raise
+            cancelled_error = exc
         except Exception as exc:  # noqa: BLE001
             logger.exception("Unified tool gateway failed for %s", tool.name)
             final = ToolOutcome(
                 status="failed",
+                result_status="invalid",
                 retryable=bool(getattr(tool, "read_only", False)),
                 error_code="tool_gateway_error",
                 diagnostics=str(exc)[:1000],
@@ -526,80 +725,123 @@ class ToolGateway:
                     isError=True,
                 ),
             )
-            yield final
-        finally:
-            if final is not None:
-                final.trace_id = trace_id
-                final.attempt_id = attempt_id
-                final.arguments_hash = arguments_hash
-                final.elapsed_ms = max(
-                    0, int((time.monotonic() - started_monotonic) * 1000)
-                )
-                if final.result is not None:
-                    final.content = "\n".join(
-                        str(getattr(item, "text", "") or "")
-                        for item in final.result.content
-                        if getattr(item, "text", None)
-                    )[:65536]
-                    final.structured_content = final.result.structuredContent
-            output = final.result if final is not None else None
-            store.finish_attempt(
-                attempt_id=attempt_id,
-                status=final.status if final is not None else "empty",
-                error_code=final.error_code if final is not None else "empty_result",
-                output=output,
+
+        if final is None:
+            final = ToolOutcome(
+                status="empty",
+                result_status="empty",
+                retryable=True,
+                error_code="empty_result",
+                diagnostics="Tool invocation produced no terminal outcome.",
             )
-            if final is not None and final.error_code != "invalid_arguments":
-                cls.scheduler.observe(tool.name, final.status)
-            if final is not None and final.status in {"success", "direct_sent"}:
-                source_url = ""
-                if final.result and final.result.structuredContent:
-                    source_url = str(
-                        final.result.structuredContent.get("source_url", "")
-                    )[:500]
+        final.trace_id = trace_id
+        final.attempt_id = attempt_id
+        final.arguments_hash = arguments_hash
+        final.elapsed_ms = max(0, int((time.monotonic() - started_monotonic) * 1000))
+        if final.result is not None:
+            final.content = "\n".join(
+                str(getattr(item, "text", "") or "")
+                for item in final.result.content
+                if getattr(item, "text", None)
+            )[:65536]
+            if final.structured_content is None:
+                final.structured_content = final.result.structuredContent
+        final.classify_result()
+        if is_memory_tool:
+            memory_trace_record(
+                event,
+                "GATEWAY_RETURNING",
+                gateway_authoritative_result_type=(
+                    type(final.structured_content).__name__
+                    if final.structured_content is not None
+                    else "MISSING"
+                ),
+                gateway_display_result_type=(
+                    type(final.result).__name__ if final.result is not None else "MISSING"
+                ),
+            )
+        output = final.result or {
+            "content": final.content,
+            "structured_content": final.structured_content,
+        }
+        evidence_created = False
+        if (
+            final.status == "success"
+            and final.result_status == "valid"
+            and (final.content or final.structured_content)
+            and tool.name != "search_memory"
+        ):
+            source_url = ""
+            if isinstance(final.structured_content, dict):
+                source_url = str(final.structured_content.get("source_url", ""))[:500]
+            try:
                 evidence_id = store.record_evidence(
                     trace_id=trace_id,
                     attempt_id=attempt_id,
                     source_name=tool.name,
-                    content=output or "",
+                    content=output,
                     source_url=source_url,
-                    freshness="live" if source_url else "unknown",
+                    freshness="live",
                     confidence=1.0,
                 )
                 final.evidence_ids.append(evidence_id)
-            if final is not None:
-                # Completion is deterministic and recorded after evidence is
-                # attached; the model may observe this decision but cannot
-                # override policy or claim success without the required proof.
-                plan = (
-                    event.get_extra(
-                        "agent_tool_plan",
-                        event.get_extra("agent_control_tool_plan", {})
-                        if hasattr(event, "get_extra")
-                        else {},
-                    )
-                    if event is not None and hasattr(event, "get_extra")
-                    else {}
+                evidence_created = True
+            except Exception:  # noqa: BLE001
+                logger.exception(
+                    "Failed to record tool evidence for attempt %s", attempt_id
                 )
-                decision = completion_check_for_tool(final, tool, plan)
-                if event is not None and hasattr(event, "set_extra"):
-                    event.set_extra("agent_completion_decision", decision.to_dict())
-                if not decision.complete and final.status == "success":
-                    store.update_phase(
-                        trace_id,
-                        "OBSERVING",
-                        reason=decision.reason,
-                    )
-            if final is not None and final.status not in {"success", "direct_sent"}:
-                store.update_phase(
-                    trace_id,
-                    "OBSERVING",
-                    reason=final.error_code or final.status,
-                )
-            if not trace_started:
+        final.classify_result()
+        final.result_valid = bool(
+            final.result_status == "valid"
+            and final.status == "success"
+            and (evidence_created or tool.name == "search_memory")
+        )
+        if not final.result_valid and final.result_status == "valid":
+            final.result_status = "unverified"
+        store.finish_attempt(
+            attempt_id=attempt_id,
+            execution_status=final.status,
+            result_status=final.result_status,
+            result_valid=final.result_valid,
+            delivery_status=final.delivery_status,
+            execution_ms=final.elapsed_ms,
+            error_code=final.error_code,
+            output=output,
+        )
+        if final.error_code != "invalid_arguments":
+            cls.scheduler.observe(tool.name, final.status)
+
+        plan = (
+            event.get_extra(
+                "agent_tool_plan",
+                event.get_extra("agent_control_tool_plan", {})
+                if hasattr(event, "get_extra")
+                else {},
+            )
+            if event is not None and hasattr(event, "get_extra")
+            else {}
+        )
+        decision = completion_check_for_tool(final, tool, plan)
+        if event is not None and hasattr(event, "set_extra"):
+            event.set_extra("agent_completion_decision", decision.to_dict())
+        if not decision.complete and final.status == "success":
+            store.update_phase(trace_id, "OBSERVING", reason=decision.reason)
+        if final.status not in {"success", "direct_sent"}:
+            store.update_phase(
+                trace_id,
+                "OBSERVING",
+                reason=final.error_code or final.status,
+            )
+        if owned_run:
+            if final.status == "cancelled":
+                store.cancel_run(trace_id, reason="standalone_tool_cancelled")
+            else:
                 store.finish_run(
                     trace_id,
-                    final.status if final is not None else "empty",
+                    final.status,
+                    reason="standalone_tool_gateway",
                 )
-                if event is not None and hasattr(event, "set_extra"):
-                    event.set_extra("agent_trace_started", False)
+
+        if cancelled_error is not None:
+            raise cancelled_error
+        yield final

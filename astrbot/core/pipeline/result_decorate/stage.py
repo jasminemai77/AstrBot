@@ -128,10 +128,46 @@ class ResultDecorateStage(Stage):
         event: AstrMessageEvent,
     ) -> None | AsyncGenerator[None, None]:
         result = event.get_result()
+        native_control = event.get_extra("native_search_control", {})
+        native_terminal_state = (
+            native_control.get("state") if isinstance(native_control, dict) else None
+        )
+        if event.get_extra("native_search_terminal_committed", False) or (
+            native_terminal_state in {"COMPLETED", "CONSUMED"}
+        ):
+            event.clear_result()
+            return
         if result is None or not result.chain:
             return
 
         if result.result_content_type == ResultContentType.STREAMING_RESULT:
+            return
+
+        native_control = event.get_extra("native_search_control", {})
+        if (
+            isinstance(native_control, dict)
+            and native_control.get("state") == "COMPLETED"
+        ):
+            event.set_extra("response_diversity_skipped", True)
+            event.set_extra("meme_manager_skipped", True)
+            event.set_extra("native_search_event_consumed", True)
+            event.clear_result()
+            logger.info(
+                "native_search_event_consumed=true native_search_state=COMPLETED "
+                "response_diversity_skipped=true meme_manager_skipped=true"
+            )
+            return
+
+        response_contract = event.get_extra("response_contract") or event.get_extra(
+            "exact_reply_contract"
+        )
+        if isinstance(response_contract, dict) and (
+            response_contract.get("type") in {"EXACT_OUTPUT", "EXACT_TEXT"}
+            or response_contract.get("expected_text")
+        ):
+            event.set_extra("response_diversity_skipped", True)
+            event.set_extra("meme_manager_skipped", True)
+            logger.info("response_diversity_skipped=true meme_manager_skipped=true")
             return
 
         is_stream = result.result_content_type == ResultContentType.STREAMING_FINISH

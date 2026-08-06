@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import copy
 import datetime
+import hashlib
 import json
 import os
 import platform
@@ -16,6 +17,7 @@ from astrbot.core.agent.execution_policy import get_agent_execution_policy
 from astrbot.core.agent.handoff import HandoffTool
 from astrbot.core.agent.mcp_client import MCPTool
 from astrbot.core.agent.message import TextPart
+from astrbot.core.agent.route_execution_plan import validate_route_execution_plan
 from astrbot.core.agent.tool import ToolSet
 from astrbot.core.astr_agent_context import AgentContextWrapper, AstrAgentContext
 from astrbot.core.astr_agent_hooks import MAIN_AGENT_HOOKS
@@ -479,17 +481,91 @@ async def _ensure_persona_and_skills(
     if not req.conversation:
         return
 
-    (
-        persona_id,
-        persona,
-        _,
-        use_webchat_special_default,
-    ) = await plugin_context.persona_manager.resolve_selected_persona(
-        umo=event.unified_msg_origin,
-        conversation_persona_id=req.conversation.persona_id,
-        platform_name=event.get_platform_name(),
-        provider_settings=cfg,
+    persona_manager = getattr(plugin_context, "persona_manager", None)
+    if persona_manager is None or not hasattr(
+        persona_manager, "resolve_selected_persona"
+    ):
+        if hasattr(event, "set_extra"):
+            event.set_extra("memory_persona_scope_source", "NONE")
+            event.set_extra("memory_persona_scope_hash", "")
+        logger.info(
+            "scope_resolution_status=FAIL persona_scope_available=false "
+            "persona_scope_source=NONE persona_scope_hash_present=false"
+        )
+        return
+
+    persona_settings = (
+        cfg.get("provider_settings", cfg) if isinstance(cfg, dict) else {}
     )
+
+    event_persona_id = ""
+    persona_object = getattr(event, "persona", None)
+    if persona_object is not None:
+        event_persona_id = str(
+            getattr(persona_object, "id", None)
+            or getattr(persona_object, "persona_id", None)
+            or getattr(persona_object, "name", None)
+            or ""
+        ).strip()
+    if not event_persona_id and hasattr(event, "get_extra"):
+        event_persona_id = str(event.get_extra("agent_persona_id", "") or "").strip()
+
+    conversation_persona_id = str(
+        getattr(req.conversation, "persona_id", "") or ""
+    ).strip()
+    (
+        resolved_persona_id,
+        resolved_persona,
+        force_applied_persona_id,
+        use_webchat_special_default,
+    ) = await persona_manager.resolve_selected_persona(
+        umo=event.unified_msg_origin,
+        conversation_persona_id=conversation_persona_id or None,
+        platform_name=event.get_platform_name(),
+        provider_settings=persona_settings,
+    )
+
+    persona_id = event_persona_id or str(resolved_persona_id or "").strip()
+    if persona_id.lower() in {"[%none]", "global", "none", "null"}:
+        persona_id = ""
+    persona = resolved_persona
+    persona_source = "NONE"
+    if event_persona_id:
+        persona_source = "EVENT"
+        persona = persona_manager.get_persona_v3_by_id(event_persona_id) or persona
+    elif conversation_persona_id and conversation_persona_id != "[%None]":
+        persona_source = "SESSION"
+    elif force_applied_persona_id:
+        persona_source = "SESSION"
+    elif persona_id:
+        configured_default = str(
+            persona_settings.get("default_personality", "") or ""
+        ).strip()
+        persona_source = (
+            "BOUND_DEFAULT"
+            if configured_default and configured_default == persona_id
+            else "PERSONA_MANAGER"
+        )
+
+    if persona_id:
+        event.set_extra("agent_persona_id", str(persona_id))
+        event.set_extra("memory_persona_scope_source", persona_source)
+        event.set_extra(
+            "memory_persona_scope_hash",
+            hashlib.sha256(persona_id.encode("utf-8")).hexdigest()[:16],
+        )
+        logger.info(
+            "scope_resolution_status=PASS persona_scope_available=true "
+            "persona_scope_source=%s persona_scope_hash_present=true",
+            persona_source,
+        )
+    else:
+        event.set_extra("memory_persona_scope_source", "NONE")
+        event.set_extra("memory_persona_scope_hash", "")
+        logger.info(
+            "scope_resolution_status=FAIL persona_scope_available=false "
+            "persona_scope_source=NONE persona_scope_hash_present=false"
+        )
 
     set_persona_custom_error_message_on_event(
         event, extract_persona_custom_error_message_from_persona(persona)
@@ -1435,6 +1511,7 @@ async def build_main_agent(
     If apply_reset is False, will not call reset on the agent runner.
     """
     execution_policy = get_agent_execution_policy(event)
+    req_from_event_extra = False
     provider = provider or _select_provider(event, plugin_context)
     if provider is None:
         logger.info("未找到任何对话模型（提供商），跳过 LLM 请求处理。")
@@ -1448,6 +1525,7 @@ async def build_main_agent(
     if req is None:
         if event.get_extra("provider_request"):
             req = event.get_extra("provider_request")
+            req_from_event_extra = True
             assert isinstance(req, ProviderRequest), (
                 "provider_request 必须是 ProviderRequest 类型。"
             )
@@ -1588,6 +1666,12 @@ async def build_main_agent(
             req.contexts = json.loads(conversation.history)
             event.set_extra("provider_request", req)
 
+    if req_from_event_extra and req.conversation is None:
+        conversation = await _get_session_conv(event, plugin_context)
+        req.conversation = conversation
+        req.contexts = json.loads(conversation.history)
+        event.set_extra("provider_request", req)
+
     if isinstance(req.contexts, str):
         req.contexts = json.loads(req.contexts)
     thread_selected_text = event.get_extra("thread_selected_text")
@@ -1655,21 +1739,30 @@ async def build_main_agent(
         )
 
     if execution_policy and execution_policy.allowed_tools is not None:
-        allowed_tools = set(execution_policy.allowed_tools)
-        if req.func_tool:
-            req.func_tool.tools = [
-                tool for tool in req.func_tool.tools if tool.name in allowed_tools
-            ]
+        preserve = getattr(execution_policy, "preserve_tools", True)
+        if not preserve or execution_policy.allowed_tools:
+            allowed_tools = set(execution_policy.allowed_tools)
+            if req.func_tool:
+                req.func_tool.tools = [
+                    tool for tool in req.func_tool.tools if tool.name in allowed_tools
+                ]
 
-    fallback_providers = _get_fallback_chat_providers(
-        provider, plugin_context, config.provider_settings
+    provider_locked = bool(
+        execution_policy and execution_policy.provider_selection_locked
+    )
+    fallback_providers = (
+        []
+        if provider_locked
+        else _get_fallback_chat_providers(
+            provider, plugin_context, config.provider_settings
+        )
     )
     try:
         available_providers = list(plugin_context.get_all_providers())
     except (AttributeError, TypeError):
         available_providers = []
     selected_provider = provider
-    if not (
+    if not provider_locked and not (
         execution_policy
         and execution_policy.provider_id
         and event.get_extra("agent_vision_preprocessed")
@@ -1699,6 +1792,26 @@ async def build_main_agent(
                 configured_model,
             )
         req.model = None
+    if provider_locked:
+        actual_provider_id = str(provider.provider_config.get("id", ""))
+        actual_protocol = (
+            "GEMINI_NATIVE"
+            if actual_provider_id.startswith("apinebula_gemini_native_search/")
+            else "OPENAI_COMPAT"
+            if actual_provider_id.startswith("apinebula_gemini/")
+            else "CONFIGURED"
+        )
+        valid, reason = validate_route_execution_plan(
+            event,
+            actual_provider_id=actual_provider_id,
+            actual_protocol=actual_protocol,
+            primary_reply=True,
+            call_role="PRIMARY_REPLY",
+        )
+        if not valid:
+            logger.error("ROUTE_PLAN_EXECUTION_VALIDATED valid=false reason=%s", reason)
+            _set_llm_error_message(event, reason)
+            return None
 
     if provider.provider_config.get("max_context_tokens", 0) <= 0:
         model = provider.get_model()

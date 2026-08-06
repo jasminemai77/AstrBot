@@ -1,20 +1,46 @@
 import abc
 import asyncio
+import contextvars
 import hashlib
 import os
 import re
 import uuid
 from collections.abc import AsyncGenerator
+from contextlib import contextmanager
 from time import time
 from typing import Any
 
 from astrbot import logger
+from astrbot.core.agent.claim_context import (
+    CLAIM_CONTEXT_TRANSPORT_KEY,
+    ClaimContext,
+    ClaimType,
+    DeliveryCandidate,
+    DeliverySurface,
+    ObserverStatus,
+    RunIdentitySnapshot,
+    payload_digest,
+    validate_claim_context,
+    validate_delivery_candidate,
+)
+from astrbot.core.agent.stream_delivery import (
+    StreamChunkRequest,
+    StreamDeliveryLedger,
+    StreamIdentity,
+)
+from astrbot.core.agent.terminal_delivery import (
+    TerminalDeliveryComponent,
+    TerminalDeliveryLedger,
+    TerminalDeliveryRequest,
+    component_content_digest,
+)
 from astrbot.core.agent.tool import ToolSet
 from astrbot.core.db.po import Conversation
 from astrbot.core.message.components import (
     At,
     AtAll,
     BaseMessageComponent,
+    ComponentType,
     Face,
     Forward,
     Image,
@@ -30,6 +56,64 @@ from astrbot.core.utils.trace import TraceSpan
 from .astrbot_message import AstrBotMessage, Group
 from .message_session import MessageSesion, MessageSession  # noqa
 from .platform_metadata import PlatformMetadata
+
+_AGENT_DELIVERY_SCOPE: contextvars.ContextVar[
+    tuple[
+        int,
+        DeliverySurface,
+        tuple[ClaimType, ...],
+        bool,
+        int | None,
+        int | None,
+    ]
+    | None
+] = contextvars.ContextVar("agent_delivery_scope", default=None)
+
+_AGENT_LIVE_TTS_STREAM_SCOPE: contextvars.ContextVar[tuple[int, object] | None] = (
+    contextvars.ContextVar("agent_live_tts_stream_scope", default=None)
+)
+_AGENT_OUTBOUND_AUDIT_SCOPE: contextvars.ContextVar[tuple[str, str] | None] = (
+    contextvars.ContextVar("agent_outbound_audit_scope", default=None)
+)
+_SYSTEM_NOTIFICATION_OUTBOUND_SCOPE: contextvars.ContextVar[bool] = (
+    contextvars.ContextVar("system_notification_outbound_scope", default=False)
+)
+
+
+def get_agent_outbound_audit_hashes() -> tuple[str, str]:
+    """Return the current task's non-reversible outbound correlation hashes.
+
+    Returns:
+        Event and response-bundle hashes, or empty strings outside Agent delivery.
+    """
+
+    return _AGENT_OUTBOUND_AUDIT_SCOPE.get() or ("", "")
+
+
+def is_system_notification_outbound() -> bool:
+    """Return whether the current outbound action is an explicit system notice.
+
+    Returns:
+        Whether a caller deliberately classified this task-local action as a
+        system notification rather than a user-event response.
+    """
+
+    return _SYSTEM_NOTIFICATION_OUTBOUND_SCOPE.get()
+
+
+@contextmanager
+def system_notification_outbound_scope():
+    """Mark one task-local outbound action as an explicit system notification.
+
+    Yields:
+        None while the explicit system-notification marker is active.
+    """
+
+    token = _SYSTEM_NOTIFICATION_OUTBOUND_SCOPE.set(True)
+    try:
+        yield
+    finally:
+        _SYSTEM_NOTIFICATION_OUTBOUND_SCOPE.reset(token)
 
 
 class AstrMessageEvent(abc.ABC):
@@ -73,6 +157,17 @@ class AstrMessageEvent(abc.ABC):
         # self.unified_msg_origin = str(self.session)
         """统一的消息来源字符串。格式为 platform_name:message_type:session_id"""
         self._result: MessageEventResult | None = None
+        correlation_material = "\x00".join(
+            (
+                str(platform_meta.id),
+                str(message_type.value),
+                str(session_id),
+                str(getattr(message_obj, "message_id", "")),
+            )
+        )
+        self._event_correlation_id = hashlib.blake2b(
+            correlation_material.encode("utf-8", errors="replace"), digest_size=32
+        ).hexdigest()
         """消息事件的结果"""
 
         self.created_at = time()
@@ -90,6 +185,13 @@ class AstrMessageEvent(abc.ABC):
         self._has_send_oper = False
         self._send_oper_count = 0
         """在此次事件中是否有过至少一次发送消息的操作"""
+        self._agent_claim_identity: RunIdentitySnapshot | None = None
+        self._agent_claim_binding_id = ""
+        self._agent_claim_sequence = 0
+        self._agent_delivery_candidates: list[DeliveryCandidate] = []
+        self._agent_terminal_delivery_ledger = TerminalDeliveryLedger()
+        self._agent_stream_delivery_ledger = StreamDeliveryLedger()
+        self._agent_stream_id = ""
         self.call_llm = False
         """是否在此消息事件中禁止默认的 LLM 请求"""
         self._temporary_local_files: list[str] = []
@@ -105,6 +207,93 @@ class AstrMessageEvent(abc.ABC):
     def unified_msg_origin(self) -> str:
         """统一的消息来源字符串。格式为 platform_name:message_type:session_id"""
         return str(self.session)
+
+    @property
+    def event_correlation_id(self) -> str:
+        """Return the stable, non-reversible identifier for this inbound event.
+
+        Returns:
+            Digest shared by all Runner invocations for this event.
+        """
+
+        return self._event_correlation_id
+
+    def claim_visible_response_bundle(self) -> bool:
+        """Claim the event's only user-visible response bundle atomically.
+
+        Returns:
+            Whether the current Runner owns the event response bundle.
+        """
+
+        from astrbot.core.agent.evidence_store import get_agent_evidence_store
+
+        trace_id = str(self.get_extra("agent_trace_id", "") or "")
+        run_id = str(self.get_extra("agent_run_id", "") or "")
+        bundle_id = str(self.get_extra("agent_response_bundle_id", "") or "")
+        if not (trace_id and run_id and bundle_id):
+            trace_id = f"event-{self.event_correlation_id}"
+            run_id = f"event-{self.event_correlation_id}"
+            bundle_id = f"bundle-{self.event_correlation_id}"
+        claimed = get_agent_evidence_store().claim_response_bundle(
+            event_correlation_id=self.event_correlation_id,
+            bundle_id=bundle_id,
+            trace_id=trace_id,
+            run_id=run_id,
+        )
+        if claimed:
+            # Native handlers can own a response without a ToolLoop Runner.
+            # Persist the same binding values that agent_delivery_scope reads
+            # so the final OneBot guard sees the authoritative bundle.
+            self.set_extra("agent_trace_id", trace_id)
+            self.set_extra("agent_run_id", run_id)
+            self.set_extra("agent_response_bundle_id", bundle_id)
+            self.set_extra("agent_response_bundle_claimed", True)
+        return claimed
+
+    def has_visible_response_bundle(self) -> bool:
+        """Return whether this event has already claimed a visible response.
+
+        Returns:
+            Whether a response bundle is already associated with this event.
+        """
+
+        from astrbot.core.agent.evidence_store import get_agent_evidence_store
+
+        return get_agent_evidence_store().has_response_bundle(self.event_correlation_id)
+
+    def reserve_visible_delivery(self) -> bool:
+        """Reserve this event's only in-process user-visible delivery.
+
+        Returns:
+            Whether no prior committed or in-process delivery owns the event.
+        """
+
+        if self.get_extra("delivery_committed", False) or self.get_extra(
+            "visible_delivery_in_progress", False
+        ):
+            return False
+        self.set_extra("visible_delivery_in_progress", True)
+        return True
+
+    def release_visible_delivery(self) -> None:
+        """Release an unsuccessful in-process delivery reservation."""
+
+        self.set_extra("visible_delivery_in_progress", False)
+
+    def commit_visible_delivery(self) -> bool:
+        """Irreversibly commit the event's single user-visible delivery.
+
+        Returns:
+            Whether this call made the first successful commit.
+        """
+
+        if self.get_extra("delivery_committed", False):
+            return False
+        count = int(self.get_extra("visible_send_count", 0) or 0)
+        self.set_extra("visible_delivery_in_progress", False)
+        self.set_extra("delivery_committed", True)
+        self.set_extra("visible_send_count", count + 1)
+        return True
 
     @unified_msg_origin.setter
     def unified_msg_origin(self, value: str) -> None:
@@ -234,6 +423,437 @@ class AstrMessageEvent(abc.ABC):
         logger.info(f"清除 {self.get_platform_name()} 的额外信息: {self._extras}")
         self._extras.clear()
 
+    def start_agent_claim_binding(
+        self, identity: RunIdentitySnapshot
+    ) -> tuple[str, int]:
+        """Start a new event-local Run generation for ClaimContext transport.
+
+        Args:
+            identity: Immutable identity of the newly active Run.
+
+        Returns:
+            The fixed binding ID and generation sequence for this Run.
+        """
+
+        self._agent_claim_sequence += 1
+        self._agent_claim_binding_id = identity.event_binding_id
+        self._agent_claim_identity = identity
+        self._extras.pop(CLAIM_CONTEXT_TRANSPORT_KEY, None)
+        return self._agent_claim_binding_id, self._agent_claim_sequence
+
+    def publish_agent_claim_context(self, context: ClaimContext) -> None:
+        """Publish a validated immutable context on the fixed transport key.
+
+        Args:
+            context: Completion context for the active event-local binding.
+
+        Raises:
+            ValueError: If the context is stale or belongs to another Run/event.
+        """
+
+        status = validate_claim_context(
+            context,
+            identity=self._agent_claim_identity,
+            event_binding_id=self._agent_claim_binding_id,
+            created_sequence=self._agent_claim_sequence,
+        )
+        active_trace_id = str(self._extras.get("agent_trace_id", "") or "").strip()
+        if active_trace_id and active_trace_id != context.identity.trace_id:
+            status = ObserverStatus.IDENTITY_MISMATCH
+        if status is not ObserverStatus.MATCHED:
+            raise ValueError(f"claim context rejected: {status.value}")
+        self._extras[CLAIM_CONTEXT_TRANSPORT_KEY] = context
+
+    def observe_agent_delivery(
+        self,
+        surface: DeliverySurface,
+        payload: Any,
+        *,
+        claim_type: ClaimType = ClaimType.UNKNOWN_HIGH_RISK_CLAIM,
+        claim_types: tuple[ClaimType, ...] | None = None,
+        inherit_context: bool = True,
+        segment_index: int | None = None,
+        segment_count: int | None = None,
+    ) -> DeliveryCandidate:
+        """Append a privacy-safe event-local shadow delivery record.
+
+        Args:
+            surface: Structured producer delivery surface.
+            payload: Payload used transiently to compute a stable digest.
+            claim_type: Compatibility form of one producer claim category.
+            claim_types: Structured producer claim categories.
+            inherit_context: Whether the active foreground Run context applies.
+            segment_index: Zero-based segment index, when segmented.
+            segment_count: Total segment count, when segmented.
+
+        Returns:
+            The immutable appended observer record.
+        """
+
+        context = (
+            self._extras.get(CLAIM_CONTEXT_TRANSPORT_KEY) if inherit_context else None
+        )
+        if not isinstance(context, ClaimContext):
+            context = None
+        status = validate_claim_context(
+            context,
+            identity=self._agent_claim_identity,
+            event_binding_id=self._agent_claim_binding_id,
+            created_sequence=self._agent_claim_sequence,
+        )
+        active_trace_id = str(self._extras.get("agent_trace_id", "") or "").strip()
+        if (
+            active_trace_id
+            and self._agent_claim_identity is not None
+            and active_trace_id != self._agent_claim_identity.trace_id
+        ):
+            status = ObserverStatus.IDENTITY_MISMATCH
+        candidate_id = f"candidate-{uuid.uuid4().hex}"
+        existing_ids = {
+            record.candidate_id for record in self._agent_delivery_candidates
+        }
+        while candidate_id in existing_ids:
+            candidate_id = f"candidate-{uuid.uuid4().hex}"
+        candidate_identity = self._agent_claim_identity or RunIdentitySnapshot(
+            trace_id="unbound-trace",
+            run_id="unbound-run",
+            runtime_instance_id="unbound-runtime",
+            event_binding_id="unbound-event",
+        )
+        candidate = DeliveryCandidate(
+            candidate_id=candidate_id,
+            event_binding_id=self._agent_claim_binding_id or "unbound-event",
+            identity=candidate_identity,
+            surface=surface,
+            claim_types=claim_types or (claim_type,),
+            payload_digest=payload_digest(payload),
+            segment_index=segment_index,
+            segment_count=segment_count,
+            created_sequence=self._agent_claim_sequence,
+            identity_complete=self._agent_claim_identity is not None,
+            identity_matches=status is ObserverStatus.MATCHED,
+            completion_published=context is not None,
+            completion_phase="post_completion" if context else "pre_completion",
+            observer_status=status,
+        )
+        validated_status = status
+        if status is ObserverStatus.MATCHED:
+            validated_status = validate_delivery_candidate(
+                candidate,
+                context,
+                identity=self._agent_claim_identity,
+                event_binding_id=self._agent_claim_binding_id,
+                created_sequence=self._agent_claim_sequence,
+            )
+        if validated_status is not status:
+            candidate = DeliveryCandidate(
+                candidate_id=candidate.candidate_id,
+                event_binding_id=candidate.event_binding_id,
+                identity=candidate.identity,
+                surface=candidate.surface,
+                claim_types=candidate.claim_types,
+                payload_digest=candidate.payload_digest,
+                segment_index=candidate.segment_index,
+                segment_count=candidate.segment_count,
+                created_sequence=candidate.created_sequence,
+                identity_complete=candidate.identity_complete,
+                identity_matches=validated_status is ObserverStatus.MATCHED,
+                completion_published=candidate.completion_published,
+                completion_phase=candidate.completion_phase,
+                observer_status=validated_status,
+            )
+        self._agent_delivery_candidates.append(candidate)
+        return candidate
+
+    @contextmanager
+    def agent_delivery_scope(
+        self,
+        surface: DeliverySurface,
+        *,
+        claim_types: tuple[ClaimType, ...] = (ClaimType.UNKNOWN_HIGH_RISK_CLAIM,),
+        inherit_context: bool = True,
+        segment_index: int | None = None,
+        segment_count: int | None = None,
+    ):
+        """Bind one producer classification to the current async call context.
+
+        Args:
+            surface: Structured surface for the next real send in this scope.
+            claim_types: Immutable producer claim categories.
+            inherit_context: Whether the foreground ClaimContext applies.
+            segment_index: Zero-based segment index, when segmented.
+            segment_count: Total segment count, when segmented.
+
+        Yields:
+            None while the task-local classification is active.
+        """
+
+        token = _AGENT_DELIVERY_SCOPE.set(
+            (
+                id(self),
+                surface,
+                tuple(claim_types),
+                inherit_context,
+                segment_index,
+                segment_count,
+            )
+        )
+        bundle_id = str(self.get_extra("agent_response_bundle_id", "") or "")
+        bundle_claimed = self.get_extra("agent_response_bundle_claimed", False) is True
+        audit_token = _AGENT_OUTBOUND_AUDIT_SCOPE.set(
+            (
+                hashlib.sha256(self.event_correlation_id.encode("utf-8")).hexdigest()[
+                    :16
+                ]
+                if self.event_correlation_id
+                else "",
+                hashlib.sha256(bundle_id.encode("utf-8")).hexdigest()[:16]
+                if bundle_id and bundle_claimed
+                else "",
+            )
+        )
+        try:
+            yield
+        finally:
+            _AGENT_OUTBOUND_AUDIT_SCOPE.reset(audit_token)
+            _AGENT_DELIVERY_SCOPE.reset(token)
+
+    @contextmanager
+    def agent_live_tts_stream_scope(self, stream: object):
+        """Bind one Live TTS stream to the current task and event.
+
+        Args:
+            stream: Exact async stream produced by the Live TTS path.
+
+        Yields:
+            None while the task-local stream binding is active.
+        """
+
+        token = _AGENT_LIVE_TTS_STREAM_SCOPE.set((id(self), stream))
+        try:
+            yield
+        finally:
+            _AGENT_LIVE_TTS_STREAM_SCOPE.reset(token)
+
+    def consume_agent_live_tts_stream(self, stream: object) -> bool:
+        """Consume a matching task-local Live TTS stream binding once.
+
+        Args:
+            stream: Current streaming result presented to RespondStage.
+
+        Returns:
+            Whether the current task holds a binding for this event and stream.
+        """
+
+        binding = _AGENT_LIVE_TTS_STREAM_SCOPE.get()
+        if binding is None or binding[0] != id(self) or binding[1] is not stream:
+            return False
+        _AGENT_LIVE_TTS_STREAM_SCOPE.set(None)
+        return True
+
+    def get_agent_delivery_observations(self) -> tuple[DeliveryCandidate, ...]:
+        """Return an immutable snapshot of event-local delivery observations.
+
+        Returns:
+            All append-only observer records currently stored on this event.
+        """
+
+        return tuple(self._agent_delivery_candidates)
+
+    def build_terminal_delivery_request(
+        self,
+        message: MessageChain,
+        *,
+        claim_types: tuple[ClaimType, ...] = (ClaimType.UNKNOWN_HIGH_RISK_CLAIM,),
+    ) -> TerminalDeliveryRequest | None:
+        """Build one non-appending pre-send terminal delivery request.
+
+        Args:
+            message: Non-stream terminal message chain to classify transiently.
+            claim_types: Producer claim categories for ClaimGuard validation.
+
+        Returns:
+            A request for the SHADOW boundary, or ``None`` without an active
+            matching Agent ClaimContext.
+        """
+
+        context = self._extras.get(CLAIM_CONTEXT_TRANSPORT_KEY)
+        if not isinstance(context, ClaimContext):
+            return None
+        status = validate_claim_context(
+            context,
+            identity=self._agent_claim_identity,
+            event_binding_id=self._agent_claim_binding_id,
+            created_sequence=self._agent_claim_sequence,
+        )
+        if status is not ObserverStatus.MATCHED or self._agent_claim_identity is None:
+            return None
+        candidate = DeliveryCandidate(
+            candidate_id=f"pre-send-{uuid.uuid4().hex}",
+            event_binding_id=self._agent_claim_binding_id,
+            identity=self._agent_claim_identity,
+            surface=DeliverySurface.TERMINAL_RESPONSE,
+            claim_types=tuple(claim_types),
+            payload_digest=payload_digest(message),
+            segment_index=None,
+            segment_count=None,
+            created_sequence=self._agent_claim_sequence,
+            identity_complete=True,
+            identity_matches=True,
+            completion_published=True,
+            completion_phase="post_completion",
+            observer_status=ObserverStatus.MATCHED,
+        )
+        unsupported_types = {
+            ComponentType.Image,
+            ComponentType.Record,
+            ComponentType.Video,
+            ComponentType.File,
+            ComponentType.Unknown,
+        }
+        components = tuple(
+            TerminalDeliveryComponent(
+                component.type.value,
+                component_content_digest(component.toDict()),
+            )
+            for component in message.chain
+        )
+        target_source = f"{self.get_platform_id()}:{self.message_obj.session_id}"
+        input_source = str(getattr(self.message_obj, "message_id", "") or "input")
+        return TerminalDeliveryRequest(
+            candidate=candidate,
+            context=context,
+            input_id=hashlib.sha256(input_source.encode("utf-8")).hexdigest(),
+            target=hashlib.sha256(target_source.encode("utf-8")).hexdigest(),
+            components=components,
+            unsupported=any(
+                component.type in unsupported_types for component in message.chain
+            ),
+        )
+
+    def get_terminal_delivery_ledger(self) -> TerminalDeliveryLedger:
+        """Return the event-local, Run-local SHADOW delivery ledger.
+
+        Returns:
+            The mutable ledger that is discarded with this message event.
+        """
+
+        return self._agent_terminal_delivery_ledger
+
+    def build_stream_chunk_delivery_request(
+        self,
+        message: MessageChain,
+        sequence: int,
+        *,
+        claim_types: tuple[ClaimType, ...] = (ClaimType.SAFE_NON_EXECUTIONAL,),
+    ) -> StreamChunkRequest | None:
+        """Build one non-appending, SHADOW-only stream chunk request.
+
+        The helper only hashes component descriptors. It never resolves media,
+        touches an adapter, or reads a URI/path represented by a component.
+
+        Args:
+            message: Current stream chunk supplied by the controller.
+            sequence: Monotonic zero-based chunk position.
+            claim_types: Frozen producer claims for ClaimGuard evaluation.
+
+        Returns:
+            A request bound to the active ClaimContext, or ``None`` when no
+            matching Agent Run owns this event.
+        """
+
+        context = self._extras.get(CLAIM_CONTEXT_TRANSPORT_KEY)
+        if not isinstance(context, ClaimContext) or self._agent_claim_identity is None:
+            return None
+        status = validate_claim_context(
+            context,
+            identity=self._agent_claim_identity,
+            event_binding_id=self._agent_claim_binding_id,
+            created_sequence=self._agent_claim_sequence,
+        )
+        if status is not ObserverStatus.MATCHED:
+            return None
+        if not self._agent_stream_id:
+            seed = ":".join(
+                (
+                    self._agent_claim_identity.runtime_instance_id,
+                    self._agent_claim_identity.run_id,
+                    self._agent_claim_identity.trace_id,
+                    self._agent_claim_binding_id,
+                )
+            )
+            self._agent_stream_id = hashlib.sha256(seed.encode("utf-8")).hexdigest()
+        candidate = DeliveryCandidate(
+            candidate_id=f"stream-pre-send-{uuid.uuid4().hex}",
+            event_binding_id=self._agent_claim_binding_id,
+            identity=self._agent_claim_identity,
+            surface=DeliverySurface.STREAMING_DELTA,
+            claim_types=tuple(claim_types),
+            payload_digest=payload_digest(message),
+            segment_index=sequence,
+            segment_count=None,
+            created_sequence=self._agent_claim_sequence,
+            identity_complete=True,
+            identity_matches=True,
+            completion_published=True,
+            completion_phase="post_completion",
+            observer_status=ObserverStatus.MATCHED,
+        )
+        unsupported_types = {
+            ComponentType.Record,
+            ComponentType.Video,
+            ComponentType.File,
+            ComponentType.Unknown,
+        }
+        components: list[TerminalDeliveryComponent] = []
+        image_without_stable_identity = False
+        for component in message.chain:
+            if isinstance(component, Image):
+                # Gate 3B3 must not read a URL, path, or media bytes merely to
+                # make a stream hash.  No stable redacted image identity is
+                # currently supplied by the message component contract, so
+                # keep the chunk explicit and out of delivery scope.
+                components.append(
+                    TerminalDeliveryComponent(
+                        component.type.value,
+                        component_content_digest("unverified-image-reference"),
+                    )
+                )
+                image_without_stable_identity = True
+                continue
+            components.append(
+                TerminalDeliveryComponent(
+                    component.type.value,
+                    component_content_digest(component.toDict()),
+                )
+            )
+        target_source = f"{self.get_platform_id()}:{self.message_obj.session_id}"
+        input_source = str(getattr(self.message_obj, "message_id", "") or "input")
+        identity = StreamIdentity(
+            runtime_instance_id=self._agent_claim_identity.runtime_instance_id,
+            run_id=self._agent_claim_identity.run_id,
+            trace_id=self._agent_claim_identity.trace_id,
+            input_id=hashlib.sha256(input_source.encode("utf-8")).hexdigest(),
+            target=hashlib.sha256(target_source.encode("utf-8")).hexdigest(),
+            stream_id=self._agent_stream_id,
+        )
+        return StreamChunkRequest(
+            identity=identity,
+            context=context,
+            candidate=candidate,
+            sequence=sequence,
+            components=tuple(components),
+            unsupported=any(
+                component.type in unsupported_types for component in message.chain
+            )
+            or image_without_stable_identity,
+        )
+
+    def get_stream_delivery_ledger(self) -> StreamDeliveryLedger:
+        """Return the event-local, Run-local Gate 3B3 stream ledger."""
+
+        return self._agent_stream_delivery_ledger
+
     def track_temporary_local_file(self, path: str) -> None:
         if path and path not in self._temporary_local_files:
             self._temporary_local_files.append(path)
@@ -285,6 +905,36 @@ class AstrMessageEvent(abc.ABC):
         目前仅支持: telegram，qq official 私聊。
         Fallback仅支持 aiocqhttp。
         """
+        try:
+            classification = _AGENT_DELIVERY_SCOPE.get()
+            if classification is not None and classification[0] == id(self):
+                (
+                    _,
+                    surface,
+                    claim_types,
+                    inherit_context,
+                    segment_index,
+                    segment_count,
+                ) = classification
+                _AGENT_DELIVERY_SCOPE.set(None)
+            else:
+                surface = DeliverySurface.UNCLASSIFIED_AGENT_DELIVERY
+                claim_types = (ClaimType.UNKNOWN_HIGH_RISK_CLAIM,)
+                inherit_context = True
+                segment_index = None
+                segment_count = None
+            self.observe_agent_delivery(
+                surface,
+                "streaming-generator",
+                claim_types=claim_types,
+                inherit_context=inherit_context,
+                segment_index=segment_index,
+                segment_count=segment_count,
+            )
+        except Exception:
+            logger.warning(
+                "Shadow delivery observer failed before streaming.", exc_info=True
+            )
         asyncio.create_task(
             Metric.upload(msg_event_tick=1, adapter_name=self.platform_meta.name),
         )
@@ -483,6 +1133,36 @@ class AstrMessageEvent(abc.ABC):
         # Leverage BLAKE2 hash function to generate a non-reversible hash of the sender ID for privacy.
         hash_obj = hashlib.blake2b(self.get_sender_id().encode("utf-8"), digest_size=16)
         sid = str(uuid.UUID(bytes=hash_obj.digest()))
+        try:
+            classification = _AGENT_DELIVERY_SCOPE.get()
+            if classification is not None and classification[0] == id(self):
+                (
+                    _,
+                    surface,
+                    claim_types,
+                    inherit_context,
+                    segment_index,
+                    segment_count,
+                ) = classification
+                _AGENT_DELIVERY_SCOPE.set(None)
+            else:
+                surface = DeliverySurface.UNCLASSIFIED_AGENT_DELIVERY
+                claim_types = (ClaimType.UNKNOWN_HIGH_RISK_CLAIM,)
+                inherit_context = True
+                segment_index = None
+                segment_count = None
+            self.observe_agent_delivery(
+                surface,
+                message,
+                claim_types=claim_types,
+                inherit_context=inherit_context,
+                segment_index=segment_index,
+                segment_count=segment_count,
+            )
+        except Exception:
+            logger.warning(
+                "Shadow delivery observer failed before send.", exc_info=True
+            )
         asyncio.create_task(
             Metric.upload(
                 msg_event_tick=1,

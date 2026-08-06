@@ -67,13 +67,23 @@ class AgentSupervisor:
                     if value and value not in required:
                         required.append(value)
 
-        if outcome.status in cls._FAILURE_STATUSES:
+        # Use result_valid if available, otherwise fall back to status check
+        result_invalid = not getattr(outcome, "result_valid", True)
+        if outcome.status in cls._FAILURE_STATUSES or result_invalid:
+            result_status = getattr(outcome, "result_status", "invalid")
             return CompletionDecision(
                 complete=False,
-                status=outcome.status,
-                reason=outcome.error_code
-                or outcome.diagnostics
-                or "tool did not produce usable evidence",
+                status=result_status if result_invalid else outcome.status,
+                reason=(
+                    f"result_status={result_status}: "
+                    if result_invalid
+                    else ""
+                )
+                + (
+                    outcome.error_code
+                    or outcome.diagnostics
+                    or "tool did not produce usable evidence"
+                ),
                 missing_evidence=required,
                 fallback_allowed=bool(
                     outcome.retryable and not outcome.side_effect_performed

@@ -6,6 +6,10 @@ from collections.abc import AsyncGenerator
 from dataclasses import replace
 
 from astrbot.core import db_helper, logger
+from astrbot.core.agent.claim_context import (
+    ClaimType,
+    DeliverySurface,
+)
 from astrbot.core.agent.execution_policy import get_agent_execution_policy
 from astrbot.core.agent.message import (
     CheckpointData,
@@ -14,6 +18,10 @@ from astrbot.core.agent.message import (
     dump_messages_with_checkpoints,
 )
 from astrbot.core.agent.response import AgentStats
+from astrbot.core.agent.workflow.coordinator import (
+    AgentWorkflowCoordinator,
+    WorkflowMode,
+)
 from astrbot.core.astr_main_agent import (
     LLM_ERROR_MESSAGE_EXTRA_KEY,
     MainAgentBuildConfig,
@@ -129,6 +137,13 @@ class InternalAgentSubStage(Stage):
 
         self.conv_manager = ctx.plugin_manager.context.conversation_manager
 
+        self.agent_workflow_v2_enabled: bool = settings.get(
+            "agent_workflow_v2_enabled", False
+        )
+        self._workflow_coordinator = AgentWorkflowCoordinator(
+            enabled=self.agent_workflow_v2_enabled,
+        )
+
         self.main_agent_cfg = MainAgentBuildConfig(
             tool_call_timeout=self.tool_call_timeout,
             tool_schema_mode=self.tool_schema_mode,
@@ -158,7 +173,12 @@ class InternalAgentSubStage(Stage):
     async def _send_llm_error_message(
         self, event: AstrMessageEvent, message: object
     ) -> None:
-        await event.send(MessageChain().message(str(message)))
+        error_chain = MessageChain().message(str(message))
+        with event.agent_delivery_scope(
+            DeliverySurface.ERROR_FALLBACK,
+            claim_types=(ClaimType.FAILURE_OR_UNAVAILABLE,),
+        ):
+            await event.send(error_chain)
 
     async def process(
         self, event: AstrMessageEvent, provider_wake_prefix: str
@@ -238,11 +258,28 @@ class InternalAgentSubStage(Stage):
                     )
 
                     build_result: MainAgentBuildResult | None = await build_main_agent(
+                        config=build_cfg,
                         event=event,
                         plugin_context=self.ctx.plugin_manager.context,
-                        config=build_cfg,
                         apply_reset=False,
                     )
+                    # Shadow coordinator for v2 workflow observability
+                    if self.agent_workflow_v2_enabled and build_result is not None:
+                        asyncio.create_task(
+                            self._workflow_coordinator.execute(
+                                session_id=str(
+                                    getattr(event, "unified_msg_origin", "")
+                                ),
+                                principal_id=str(
+                                    getattr(event, "get_sender_id", lambda: "")()
+                                ),
+                                message_text=str(
+                                    getattr(event, "message_str", "") or ""
+                                ),
+                                policy=get_agent_execution_policy(event),
+                                mode=WorkflowMode.SHADOW,
+                            )
+                        )
 
                     if build_result is None:
                         if llm_error_message := event.get_extra(
@@ -317,22 +354,34 @@ class InternalAgentSubStage(Stage):
                             )
 
                         # 使用 run_live_agent，总是使用流式响应
-                        event.set_result(
-                            MessageEventResult()
-                            .set_result_content_type(ResultContentType.STREAMING_RESULT)
-                            .set_async_stream(
-                                run_live_agent(
-                                    agent_runner,
-                                    tts_provider,
-                                    max_step,
-                                    self.show_tool_use,
-                                    self.show_tool_call_result,
-                                    show_reasoning=self.show_reasoning,
-                                    buffer_intermediate_messages=self.buffer_intermediate_messages,
-                                ),
-                            ),
+                        live_stream = run_live_agent(
+                            agent_runner,
+                            tts_provider,
+                            max_step,
+                            self.show_tool_use,
+                            self.show_tool_call_result,
+                            show_reasoning=self.show_reasoning,
+                            buffer_intermediate_messages=self.buffer_intermediate_messages,
                         )
-                        yield
+                        if tts_provider is not None:
+                            with event.agent_live_tts_stream_scope(live_stream):
+                                event.set_result(
+                                    MessageEventResult()
+                                    .set_result_content_type(
+                                        ResultContentType.STREAMING_RESULT
+                                    )
+                                    .set_async_stream(live_stream),
+                                )
+                                yield
+                        else:
+                            event.set_result(
+                                MessageEventResult()
+                                .set_result_content_type(
+                                    ResultContentType.STREAMING_RESULT
+                                )
+                                .set_async_stream(live_stream),
+                            )
+                            yield
 
                         # 保存历史记录
                         if agent_runner.done() and (
@@ -441,7 +490,12 @@ class InternalAgentSubStage(Stage):
             error_text = custom_error_message or (
                 f"Error occurred while processing agent request: {e}"
             )
-            await event.send(MessageChain().message(error_text))
+            error_chain = MessageChain().message(error_text)
+            with event.agent_delivery_scope(
+                DeliverySurface.ERROR_FALLBACK,
+                claim_types=(ClaimType.FAILURE_OR_UNAVAILABLE,),
+            ):
+                await event.send(error_chain)
         finally:
             if typing_requested:
                 try:

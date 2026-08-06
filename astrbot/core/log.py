@@ -3,6 +3,7 @@
 import asyncio
 import logging
 import os
+import re
 import sys
 import time
 from asyncio import Queue
@@ -13,8 +14,15 @@ from loguru import logger as _raw_loguru_logger
 
 from astrbot.core.config.default import VERSION
 from astrbot.core.utils.astrbot_path import get_astrbot_data_path
+from astrbot.core.utils.stdio import configure_windows_stdio
 
 CACHED_SIZE = 500
+_ANSI_ESCAPE_RE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07]*(?:\x07|\x1b\\))")
+
+
+def strip_ansi(text: str) -> str:
+    """Remove ANSI control sequences from persisted or redirected text."""
+    return _ANSI_ESCAPE_RE.sub("", text)
 
 if TYPE_CHECKING:
     from loguru import Record
@@ -155,6 +163,11 @@ class LogQueueHandler(logging.Handler):
         self.log_broker = log_broker
 
     def emit(self, record: logging.LogRecord) -> None:
+        # A handler can receive records forwarded by callback threads without
+        # first passing through the logger-level enrichment filters. Ensure the
+        # WebUI formatter never turns a diagnostic log into a callback failure.
+        _RecordEnricherFilter().filter(record)
+        _QueueAnsiColorFilter().filter(record)
         log_entry = self.format(record)
         self.log_broker.publish(
             {
@@ -198,25 +211,14 @@ class LogManager:
         if cls._configured:
             return
 
-        # Windows consoles may still expose a GBK stream.  Reconfigure the
-        # process streams before Loguru writes Unicode plugin messages so a
-        # decorative emoji can never turn a normal log event into a logging
-        # exception.  ``backslashreplace`` keeps logging best-effort even when
-        # an embedding host provides a non-reconfigurable stream.
-        for stream in (sys.stdout, sys.stderr):
-            reconfigure = getattr(stream, "reconfigure", None)
-            if reconfigure is None:
-                continue
-            try:
-                reconfigure(encoding="utf-8", errors="backslashreplace")
-            except (AttributeError, OSError, ValueError):
-                pass
-
+        configure_windows_stdio()
         _loguru.remove()
+        console_is_tty = bool(getattr(sys.stdout, "isatty", lambda: False)())
         cls._console_sink_id = _loguru.add(
             sys.stdout,
             level="DEBUG",
-            colorize=True,
+            diagnose=False,
+            colorize=console_is_tty and os.environ.get("NO_COLOR") != "1",
             filter=lambda record: not record["extra"].get("is_trace", False),
             format=(
                 "<green>[{time:HH:mm:ss.SSS}]</green> {extra[plugin_tag]} "
@@ -324,8 +326,10 @@ class LogManager:
             return _loguru.add(
                 file_path,
                 level="INFO",
+                diagnose=False,
                 format="[{time:YYYY-MM-DD HH:mm:ss.SSS}] {message}",
                 encoding="utf-8",
+                errors="backslashreplace",
                 rotation=rotation,
                 retention=retention,
                 enqueue=True,
@@ -338,18 +342,21 @@ class LogManager:
         return _loguru.add(
             file_path,
             level=logging_level_name,
+            diagnose=False,
             format=(
                 "[{time:YYYY-MM-DD HH:mm:ss.SSS}] {extra[plugin_tag]} "
                 "[{extra[short_levelname]}]{extra[astrbot_version_tag]} "
                 "[{extra[source_file]}:{extra[source_line]}]: {message}"
             ),
             encoding="utf-8",
+            errors="backslashreplace",
+            filter=lambda record: not record["extra"].get("is_trace", False),
+            colorize=False,
+            serialize=False,
+            enqueue=True,
             rotation=rotation,
             retention=retention,
-            enqueue=True,
-            filter=lambda record: not record["extra"].get("is_trace", False),
         )
-
     @classmethod
     def configure_logger(
         cls,

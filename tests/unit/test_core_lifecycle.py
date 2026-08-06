@@ -382,9 +382,10 @@ class TestAstrBotCoreLifecycleInitialize:
 
     @pytest.mark.asyncio
     async def test_initialize_sets_up_all_components(
-        self, mock_log_broker, mock_db, mock_astrbot_config
+        self, mock_log_broker, mock_db, mock_astrbot_config, monkeypatch
     ):
         """Test that initialize sets up all required components in correct order."""
+        monkeypatch.delenv("ASTRBOT_BASE_RUNTIME_PLATFORM_ONLY", raising=False)
         lifecycle = AstrBotCoreLifecycle(mock_log_broker, mock_db)
 
         # Mock all the dependencies
@@ -407,6 +408,7 @@ class TestAstrBotCoreLifecycleInitialize:
 
         mock_platform_manager = MagicMock()
         mock_platform_manager.initialize = AsyncMock()
+        mock_platform_manager.resolve_gate3d_frozen_canary_sender.return_value = None
 
         mock_conversation_manager = MagicMock()
 
@@ -487,6 +489,10 @@ class TestAstrBotCoreLifecycleInitialize:
             patch("astrbot.core.core_lifecycle.EventBus", return_value=mock_event_bus),
             patch("astrbot.core.core_lifecycle.migra", new_callable=AsyncMock),
             patch(
+                "astrbot.core.core_lifecycle.resolve_private_canary_target",
+                return_value=None,
+            ),
+            patch(
                 "astrbot.core.core_lifecycle.update_llm_metadata",
                 new_callable=AsyncMock,
             ),
@@ -522,6 +528,49 @@ class TestAstrBotCoreLifecycleInitialize:
         assert lifecycle.pipeline_scheduler_mapping is not None
 
     @pytest.mark.asyncio
+    async def test_platform_only_boot_skips_plugins_and_providers(
+        self, mock_log_broker, mock_db, mock_astrbot_config, monkeypatch
+    ):
+        """Test that platform-only boot keeps only the adapter initialization path."""
+        monkeypatch.setenv("ASTRBOT_BASE_RUNTIME_PLATFORM_ONLY", "1")
+        lifecycle = AstrBotCoreLifecycle(mock_log_broker, mock_db)
+        mock_platform_manager = MagicMock()
+        mock_platform_manager.initialize = AsyncMock()
+        mock_platform_manager.terminate = AsyncMock()
+        mock_platform_manager._platform_tasks = {}
+
+        with (
+            patch("astrbot.core.core_lifecycle.astrbot_config", mock_astrbot_config),
+            patch(
+                "astrbot.core.core_lifecycle.PlatformManager",
+                return_value=mock_platform_manager,
+            ),
+            patch("astrbot.core.core_lifecycle.PluginManager") as plugin_manager,
+            patch("astrbot.core.core_lifecycle.ProviderManager") as provider_manager,
+            patch("astrbot.core.core_lifecycle.LogManager.configure_logger"),
+            patch("astrbot.core.core_lifecycle.LogManager.configure_trace_logger"),
+        ):
+            await lifecycle.initialize()
+            await lifecycle.start()
+            await lifecycle.stop()
+
+        mock_db.initialize.assert_not_awaited()
+        plugin_manager.assert_not_called()
+        provider_manager.assert_not_called()
+        mock_platform_manager.initialize.assert_awaited_once()
+        mock_platform_manager.terminate.assert_awaited_once()
+        assert lifecycle._platform_only_mode is True
+        assert lifecycle.limited_campaign_contract_authority is None
+        assert lifecycle.explicit_whitelist_wake_ingress is None
+
+    @pytest.mark.parametrize("value", ["", "0", "false", "invalid", "2"])
+    def test_platform_only_boot_requires_exact_opt_in(self, monkeypatch, value):
+        """Test that non-opt-in values preserve the ordinary startup path."""
+        monkeypatch.setenv("ASTRBOT_BASE_RUNTIME_PLATFORM_ONLY", value)
+
+        assert AstrBotCoreLifecycle._platform_only_boot_enabled() is False
+
+    @pytest.mark.asyncio
     async def test_initialize_handles_migration_failure(
         self, mock_log_broker, mock_db, mock_astrbot_config
     ):
@@ -539,6 +588,8 @@ class TestAstrBotCoreLifecycleInitialize:
         mock_astrbot_config_mgr = MagicMock()
         mock_astrbot_config_mgr.default_conf = {}
         mock_astrbot_config_mgr.confs = {}
+        mock_platform_manager = MagicMock(initialize=AsyncMock())
+        mock_platform_manager.resolve_gate3d_frozen_canary_sender.return_value = None
 
         # Mock components that need to be created for initialize to continue
         with (
@@ -562,7 +613,7 @@ class TestAstrBotCoreLifecycleInitialize:
             ),
             patch(
                 "astrbot.core.core_lifecycle.PlatformManager",
-                return_value=MagicMock(initialize=AsyncMock()),
+                return_value=mock_platform_manager,
             ),
             patch(
                 "astrbot.core.core_lifecycle.ConversationManager",
@@ -603,6 +654,10 @@ class TestAstrBotCoreLifecycleInitialize:
             patch(
                 "astrbot.core.core_lifecycle.migra",
                 AsyncMock(side_effect=Exception("Migration failed")),
+            ),
+            patch(
+                "astrbot.core.core_lifecycle.resolve_private_canary_target",
+                return_value=None,
             ),
             patch("astrbot.core.core_lifecycle.logger") as mock_logger,
             patch(

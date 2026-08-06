@@ -21,17 +21,37 @@ ParametersType = dict[str, Any]
 class ToolOutcome:
     """Normalized result produced by any Agent tool executor.
 
-    Args:
-        status: Stable execution state understood by the Agent loop.
-        result: Optional MCP-compatible payload exposed to the model.
-        terminal: Whether a successful direct result completed the user request.
-        retryable: Whether an idempotent caller may try an approved fallback.
-        side_effect_performed: Whether the tool changed state or sent user-visible data.
-        error_code: Stable machine-readable failure category.
-        diagnostics: Sanitized runtime detail for logs and audits.
+    The three-level status model separates execution mechanics from result
+    semantics and delivery, preventing falsely-completed runs.
     """
 
-    status: Literal["success", "direct_sent", "empty", "failed", "timeout", "cancelled"]
+    # --- Execution status: did the tool run to completion? ---
+    status: Literal[
+        "success",
+        "direct_sent",
+        "empty",
+        "failed",
+        "timeout",
+        "timed_out",
+        "cancelled",
+    ] = "empty"
+    # --- Result status: is the output meaningful? ---
+    result_valid: bool = False
+    result_status: Literal[
+        "valid",
+        "empty",
+        "invalid",
+        "unavailable",
+        "stale",
+        "partial",
+        "unknown",
+        "unverified",
+    ] = "unknown"
+    # --- Delivery status: was user-visible data actually sent? ---
+    delivery_status: Literal["not_applicable", "not_sent", "sent", "send_failed"] = (
+        "not_applicable"
+    )
+
     result: mcp.types.CallToolResult | None = None
     terminal: bool = False
     retryable: bool = False
@@ -45,6 +65,64 @@ class ToolOutcome:
     attempt_id: str = ""
     arguments_hash: str = ""
     elapsed_ms: int = 0
+
+    ERROR_PATTERNS = (
+        "error:",
+        "tool error:",
+        "failed:",
+    )
+
+    UNAVAILABLE_PATTERNS = (
+        "temporarily unavailable",
+        "not available",
+        "not configured",
+        "currently unavailable",
+        "api key is not configured",
+        "service unavailable",
+        "try again later",
+    )
+
+    def classify_result(self) -> None:
+        """Classify execution and result semantics conservatively.
+
+        Result validity remains false until the Gateway binds qualifying
+        evidence to the current attempt.
+        """
+        self.result_valid = False
+        content_lower = (self.content or "").strip().lower()
+
+        if self.status == "direct_sent":
+            self.delivery_status = "sent" if self.side_effect_performed else "not_sent"
+
+        if self.status in {"failed", "timeout", "timed_out", "cancelled"}:
+            if self.result_status != "unavailable":
+                self.result_status = "invalid"
+            return
+        if self.status == "empty":
+            self.result_status = "empty"
+            return
+        if self.status == "direct_sent" and not self.side_effect_performed:
+            self.result_status = "invalid"
+            return
+        if any(pattern in content_lower for pattern in self.UNAVAILABLE_PATTERNS):
+            self.result_status = "unavailable"
+            return
+        if any(content_lower.startswith(pattern) for pattern in self.ERROR_PATTERNS):
+            self.result_status = "invalid"
+            return
+        if self.result_status in {
+            "empty",
+            "invalid",
+            "unavailable",
+            "stale",
+            "unverified",
+        }:
+            return
+        if not self.content and not self.structured_content:
+            self.result_status = "empty"
+            return
+        if self.result_status != "valid":
+            self.result_status = "unknown"
 
 
 ToolExecResult = str | mcp.types.CallToolResult | ToolOutcome
@@ -94,11 +172,11 @@ class FunctionTool(ToolSchema, Generic[TContext]):
     """
     is_background_task: bool = False
     """
-    Declare this tool as a background task. Background tasks return immediately
-    with a task identifier while the real work continues asynchronously.
+    Declare this tool as a background-marked task. The runner-owned Gateway
+    keeps the call open until the raw executor reaches a terminal outcome.
     """
     background_timeout_seconds: int = 120
-    """Hard watchdog for a background task, bounded by the job manager."""
+    """Hard watchdog for a background-marked task."""
     background_cancellable: bool = True
     """Whether a queued or running background task can be cancelled safely."""
     background_notify: bool = True
@@ -136,6 +214,36 @@ class FunctionTool(ToolSchema, Generic[TContext]):
 
     direct_send: bool = False
     """Whether a successful result may terminate the user-facing run."""
+
+    owner_plugin_id: str = ""
+    """Stable plugin identifier recorded for registration diagnostics."""
+
+    owner_module_path: str = ""
+    """Module path recorded before a plugin handler is wrapped."""
+
+    callable_qualname: str = ""
+    """Qualified handler name recorded before a plugin handler is wrapped."""
+
+    plugin_instance_generation: int = 0
+    """Generation assigned when the owning plugin instance is bound."""
+
+    registration_source: str = ""
+    """Registration path used to create this tool."""
+
+    registration_generation: int = 0
+    """Monotonic manager-local registration generation."""
+
+    registration_schema_hash: str = ""
+    """Short hash of the public schema, used only for diagnostics."""
+
+    registration_callable_hash: str = ""
+    """Short hash of the callable identity, used only for diagnostics."""
+
+    registration_plugin_instance_hash: str = ""
+    """Short hash of the bound plugin instance, used only for diagnostics."""
+
+    registration_stale: bool = False
+    """Whether this entry was superseded during plugin lifecycle handling."""
 
     def __repr__(self) -> str:
         return f"FuncTool(name={self.name}, parameters={self.parameters}, description={self.description})"

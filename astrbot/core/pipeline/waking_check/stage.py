@@ -236,3 +236,11 @@ class WakingCheckStage(Stage):
 
         if not is_wake:
             event.stop_event()
+            return
+
+        ingress = getattr(self.ctx, "limited_campaign_wake_ingress", None)
+        if ingress is not None:
+            try:
+                await ingress.ingest(event)
+            except Exception:
+                logger.error("gate5b_wake_ingress=FAILED_CLOSED", exc_info=True)

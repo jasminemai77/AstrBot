@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from enum import StrEnum
 from typing import Any, Literal
 
 from astrbot.core.platform.astr_message_event import AstrMessageEvent
@@ -12,6 +13,43 @@ AGENT_TOOL_AUTHORIZATION_EXTRA_KEY = "agent_tool_authorization"
 
 AgentRoute = Literal["fast", "standard", "deep"]
 KnowledgeMode = Literal["off", "retrieve", "agentic"]
+
+
+class ExecutionLane(StrEnum):
+    FAST = "fast"
+    LIGHT_TOOL = "light_tool"
+    HEAVY = "heavy"
+    BACKGROUND = "background"
+
+    @classmethod
+    def from_route(cls, route: str, tool_required: bool = False) -> ExecutionLane:
+        if route == "fast":
+            return cls.FAST if not tool_required else cls.LIGHT_TOOL
+        if route == "deep":
+            return cls.HEAVY
+        return cls.LIGHT_TOOL if tool_required else cls.FAST
+
+    @property
+    def default_timeout(self) -> float:
+        return {
+            ExecutionLane.FAST: 15.0,
+            ExecutionLane.LIGHT_TOOL: 45.0,
+            ExecutionLane.HEAVY: 120.0,
+            ExecutionLane.BACKGROUND: 300.0,
+        }[self]
+
+    @property
+    def default_max_steps(self) -> int:
+        return {
+            ExecutionLane.FAST: 1,
+            ExecutionLane.LIGHT_TOOL: 3,
+            ExecutionLane.HEAVY: 8,
+            ExecutionLane.BACKGROUND: 1,
+        }[self]
+
+    @property
+    def holds_session_lock(self) -> bool:
+        return self != ExecutionLane.BACKGROUND
 
 
 @dataclass(slots=True, frozen=True)
@@ -40,6 +78,7 @@ class AgentExecutionPolicy:
     route: AgentRoute
     provider_id: str | None = None
     allowed_tools: tuple[str, ...] | None = None
+    preserve_tools: bool = True
     knowledge_mode: KnowledgeMode = "off"
     max_steps: int = 3
     tool_timeout_seconds: int = 30
@@ -53,6 +92,15 @@ class AgentExecutionPolicy:
     completion_check: dict[str, Any] = field(default_factory=dict)
     principal_id: str = ""
     permission_snapshot: dict[str, Any] = field(default_factory=dict)
+    route_plan_reference: str = ""
+    route_plan_fingerprint: str = ""
+    route_plan_schema_version: int = 0
+    route_kind: str = ""
+    provider_selection_locked: bool = False
+    fallback_policy: str = ""
+    required_tool_name: str = ""
+    required_tool_mandatory: bool = False
+    execution_mode: str = ""
 
     @classmethod
     def from_value(cls, value: object) -> AgentExecutionPolicy | None:
@@ -149,9 +197,36 @@ class AgentExecutionPolicy:
             permission_snapshot, dict
         ):
             return None
+        route_plan_reference = value.get("route_plan_reference", "")
+        route_plan_fingerprint = value.get("route_plan_fingerprint", "")
+        route_plan_schema_version = value.get("route_plan_schema_version", 0)
+        route_kind = value.get("route_kind", "")
+        provider_selection_locked = value.get("provider_selection_locked", False)
+        fallback_policy = value.get("fallback_policy", "")
+        required_tool_name = value.get("required_tool_name", "")
+        required_tool_mandatory = value.get("required_tool_mandatory", False)
+        execution_mode = value.get("execution_mode", "")
+        if (
+            any(
+                not isinstance(item, str)
+                for item in (
+                    route_plan_reference,
+                    route_plan_fingerprint,
+                    route_kind,
+                    fallback_policy,
+                    required_tool_name,
+                    execution_mode,
+                )
+            )
+            or not isinstance(route_plan_schema_version, int)
+            or not isinstance(provider_selection_locked, bool)
+            or not isinstance(required_tool_mandatory, bool)
+        ):
+            return None
 
         return cls(
             route=route,
+            preserve_tools=value.get("preserve_tools", route != "fast"),
             provider_id=provider_id.strip() if provider_id else None,
             allowed_tools=allowed_tools,
             knowledge_mode=knowledge_mode,
@@ -171,6 +246,15 @@ class AgentExecutionPolicy:
             completion_check=completion_check.copy(),
             principal_id=principal_id,
             permission_snapshot=permission_snapshot.copy(),
+            route_plan_reference=route_plan_reference,
+            route_plan_fingerprint=route_plan_fingerprint,
+            route_plan_schema_version=route_plan_schema_version,
+            route_kind=route_kind,
+            provider_selection_locked=provider_selection_locked,
+            fallback_policy=fallback_policy,
+            required_tool_name=required_tool_name,
+            required_tool_mandatory=required_tool_mandatory,
+            execution_mode=execution_mode,
         )
 
 

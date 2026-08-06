@@ -1113,6 +1113,11 @@ class PluginManager:
                                 )
                             if ft.name in inactivated_llm_tools:
                                 ft.active = False
+                    llm_tools.bind_memory_tools_to_plugin_instance(
+                        metadata.module_path,
+                        plugin_id,
+                        metadata.star_cls,
+                    )
 
                 else:
                     # v3.4.0 以前的方式注册插件
@@ -1628,6 +1633,13 @@ class PluginManager:
             plugin_module_path: 插件的完整模块路径
 
         """
+        metadata = star_map.get(plugin_module_path)
+        source_plugin_id = str(
+            getattr(getattr(metadata, "star_cls", None), "plugin_id", "") or plugin_name
+        )
+        await self.context.get_extension_point_registry().unregister_plugin(
+            source_plugin_id
+        )
         plugin = None
         del star_map[plugin_module_path]
         for i, p in enumerate(star_registry):

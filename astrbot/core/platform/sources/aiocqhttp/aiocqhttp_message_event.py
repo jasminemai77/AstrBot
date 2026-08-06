@@ -1,4 +1,5 @@
 import asyncio
+import logging
 import re
 from collections.abc import AsyncGenerator
 
@@ -17,6 +18,8 @@ from astrbot.api.message_components import (
     Video,
 )
 from astrbot.api.platform import Group, MessageMember
+
+logger = logging.getLogger(__name__)
 
 
 class AiocqhttpMessageEvent(AstrMessageEvent):
@@ -182,6 +185,23 @@ class AiocqhttpMessageEvent(AstrMessageEvent):
 
     async def send(self, message: MessageChain) -> None:
         """发送消息"""
+        response_contract = self.get_extra("response_contract") or self.get_extra(
+            "exact_reply_contract"
+        )
+        if isinstance(response_contract, dict) and (
+            response_contract.get("type") in {"EXACT_OUTPUT", "EXACT_TEXT"}
+            or response_contract.get("expected_text")
+        ):
+            event_id = str(self.event_correlation_id or "").strip()
+            response_bundle_id = str(
+                self.get_extra("agent_response_bundle_id", "") or ""
+            ).strip()
+            if not event_id or not response_bundle_id:
+                self.set_extra("exact_output_auxiliary_send_blocked", True)
+                logger.warning("auxiliary_send_blocked=true")
+                return
+            self.set_extra("exact_output_auxiliary_send_blocked", False)
+            logger.info("auxiliary_send_blocked=false")
         event = getattr(self.message_obj, "raw_message", None)
 
         is_group = bool(self.get_group_id())

@@ -1,0 +1,477 @@
+{
+  "control_plane_enabled": {
+    "description": "Enable request-scoped Agent routing, identity, authorization, audit, and diagnostics. Disable for immediate legacy rollback.",
+    "type": "bool",
+    "default": true
+  },
+  "control_plane_shadow_mode": {
+    "description": "Record proposed routes and tool calls without enforcing them. Disable after the observation period.",
+    "type": "bool",
+    "default": true
+  },
+  "internal_canary_enabled": {
+    "description": "Enable request-scoped provider canary routing for exactly one configured internal account.",
+    "type": "bool",
+    "default": false
+  },
+  "internal_canary_account_id": {
+    "description": "QQ account ID permitted to use the internal provider canary.",
+    "type": "string",
+    "default": ""
+  },
+  "internal_canary_target_type": {
+    "description": "Canary identity type. QQ_ACCOUNT matches the sender; QQ_GROUP matches only a real group event.",
+    "type": "string",
+    "options": ["QQ_ACCOUNT", "QQ_GROUP"],
+    "default": "QQ_ACCOUNT"
+  },
+  "internal_canary_target_id": {
+    "description": "Normalized QQ account or group identifier. Falls back to internal_canary_account_id for compatibility.",
+    "type": "string",
+    "default": ""
+  },
+  "internal_canary_platform_ids": {
+    "description": "Platform IDs accepted for the internal account canary.",
+    "type": "list",
+    "default": ["qq", "aiocqhttp"]
+  },
+  "internal_canary_text_provider": {
+    "description": "Text provider used only for the configured internal canary account.",
+    "type": "string",
+    "_special": "select_provider",
+    "default": ""
+  },
+  "internal_canary_native_search_provider": {
+    "description": "Gemini-native provider used only for verified real-time searches by the internal canary account.",
+    "type": "string",
+    "_special": "select_provider",
+    "default": ""
+  },
+  "internal_canary_native_search_verified": {
+    "description": "Permit verified native Google Search only for real-time internal-canary requests.",
+    "type": "bool",
+    "default": false
+  },
+  "internal_canary_vision_provider": {
+    "description": "Vision provider metadata for the internal canary; it is inactive until verified.",
+    "type": "string",
+    "_special": "select_provider",
+    "default": ""
+  },
+  "internal_canary_vision_verified": {
+    "description": "Allow the internal vision provider only after an explicit image-input capability check succeeds.",
+    "type": "bool",
+    "default": false
+  },
+  "control_plane_fast_provider": {
+    "description": "Provider used for deterministic FAST routes.",
+    "type": "string",
+    "_special": "select_provider",
+    "default": "deepseek/deepseek-v4-flash"
+  },
+  "control_plane_standard_provider": {
+    "description": "Provider used for STANDARD and DEEP routes.",
+    "type": "string",
+    "_special": "select_provider",
+    "default": "deepseek/deepseek-v4-pro"
+  },
+  "control_plane_default_role": {
+    "description": "Initial role for a stable identity that has not been classified by the owner.",
+    "type": "string",
+    "options": ["guest", "member"],
+    "default": "guest"
+  },
+  "control_plane_max_concurrency": {
+    "description": "Maximum concurrent controlled LLM requests across all sessions.",
+    "type": "int",
+    "default": 4
+  },
+  "control_plane_fast_reserved_concurrency": {
+    "description": "Concurrency reserved for FAST conversational replies and unavailable to STANDARD or DEEP work.",
+    "type": "int",
+    "default": 1
+  },
+  "control_plane_fast_queue_timeout_seconds": {
+    "description": "Maximum time a FAST request waits after its reserved lane is occupied.",
+    "type": "float",
+    "default": 2.0
+  },
+  "control_plane_queue_timeout_seconds": {
+    "description": "Maximum queue wait for STANDARD and DEEP requests before load shedding.",
+    "type": "float",
+    "default": 5.0
+  },
+  "control_plane_lease_timeout_seconds": {
+    "description": "Hard deadline that reclaims an abandoned LLM concurrency lease.",
+    "type": "float",
+    "default": 120.0
+  },
+  "control_plane_deep_concurrency": {
+    "description": "Maximum concurrent DEEP requests.",
+    "type": "int",
+    "default": 1
+  },
+  "custom_intent_routes": {
+    "description": "Optional phrase-to-tool aliases. Only registered Tool Manager names are accepted.",
+    "type": "template_list",
+    "default": []
+  },
+  "adaptive_mailbox_enabled": {
+    "description": "Enable deterministic group-message classification, fragment coalescing, and bounded pre-LLM work admission.",
+    "type": "bool",
+    "default": true
+  },
+  "mailbox_global_capacity": {
+    "description": "Maximum number of not-yet-started fragment and work requests tracked globally.",
+    "type": "int",
+    "default": 32
+  },
+  "mailbox_session_capacity": {
+    "description": "Maximum number of not-yet-started requests tracked for one conversation.",
+    "type": "int",
+    "default": 6
+  },
+  "fragment_quiet_window_seconds": {
+    "description": "Quiet period used to combine same-sender conversational fragments.",
+    "type": "float",
+    "default": 1.2
+  },
+  "fragment_hard_window_seconds": {
+    "description": "Hard upper bound for one fragment aggregation batch.",
+    "type": "float",
+    "default": 4.0
+  },
+  "mailbox_max_merge_count": {
+    "description": "Maximum same-sender fragments merged into one reply request.",
+    "type": "int",
+    "default": 5
+  },
+  "knowledge_ingestion_enabled": {
+    "description": "Enable owner-reviewed, source-attributed knowledge candidates.",
+    "type": "bool",
+    "default": true
+  },
+  "knowledge_ingestion_kb_name": {
+    "description": "Target AstrBot knowledge base for approved candidates.",
+    "type": "string",
+    "default": "Agent Curated Knowledge"
+  },
+  "knowledge_ingestion_embedding_provider": {
+    "description": "Embedding Provider used when the managed knowledge base is initialized.",
+    "type": "string",
+    "_special": "select_provider",
+    "default": "google_gemini/gemini-embedding-001"
+  },
+  "knowledge_candidate_max_chars": {
+    "description": "Maximum candidate content retained for owner review.",
+    "type": "int",
+    "default": 12000
+  },
+  "knowledge_review_days": {
+    "description": "Pending candidate review expiry in days (1-30).",
+    "type": "int",
+    "default": 7
+  },
+  "knowledge_auto_stage_search_enabled": {
+    "description": "Automatically retain successful search evidence as a deduplicated, owner-reviewed knowledge candidate.",
+    "type": "bool",
+    "default": false
+  },
+  "knowledge_auto_stage_notify_owner": {
+    "description": "Notify the owner for every automatically staged search candidate. Disabled by default to avoid notification spam.",
+    "type": "bool",
+    "default": false
+  },
+  "enabled": {
+    "description": "是否启用语义路由插件。",
+    "type": "bool",
+    "default": true
+  },
+  "capability_routing_enabled": {
+    "description": "Enable safe natural-language routing to registered plugin capabilities.",
+    "type": "bool",
+    "default": true
+  },
+  "capability_min_confidence": {
+    "description": "Minimum confidence for a natural-language plugin capability route.",
+    "type": "float",
+    "default": 0.86
+  },
+  "music_enabled": {
+    "description": "是否启用自然语言点歌路由。",
+    "type": "bool",
+    "default": true
+  },
+  "image_understanding_enabled": {
+    "description": "是否启用自然语言图片理解路由。",
+    "type": "bool",
+    "default": true
+  },
+  "integrated_search_answer_enabled": {
+    "description": "搜索命中后是否只注入搜索证据，由主模型整合回答。关闭后会直接发送简短搜索摘要。",
+    "type": "bool",
+    "default": true
+  },
+  "integrated_image_answer_enabled": {
+    "description": "自然语言看图时是否只注入图片理解摘要，由主模型结合人格和上下文回答。关闭后图片插件直接回复。",
+    "type": "bool",
+    "default": true
+  },
+  "unified_tool_execution": {
+    "description": "Route natural-language search, vision, and plugin requests only through AstrBot Tool Manager.",
+    "type": "bool",
+    "default": true
+  },
+  "conversation_followup_seconds": {
+    "description": "群聊中用户明确叫过机器人后，同一用户后续消息可视为续接对话的秒数。",
+    "type": "float",
+    "default": 90
+  },
+  "recent_image_ttl_seconds": {
+    "description": "How long a recent group/private image can be reused by a following text message.",
+    "type": "float",
+    "default": 120
+  },
+  "search_context_max_items": {
+    "description": "注入给主模型的搜索证据最大条数。",
+    "type": "int",
+    "default": 5
+  },
+  "meme_auto_search_terms": {
+    "description": "即使用户没有明确说‘搜索’或‘什么梗’，命中这些网络梗、谐音和社区黑话时也先检索证据再回答。",
+    "type": "list",
+    "items": {
+      "type": "string"
+    },
+    "default": [
+      "哈基米",
+      "南北绿豆",
+      "哈基米南北绿豆",
+      "曼波",
+      "尊嘟假嘟",
+      "我嘞个豆",
+      "牢大",
+      "绝区零启动"
+    ]
+  },
+  "image_understanding_keywords": {
+    "description": "触发图片理解的自然语言关键词。",
+    "type": "list",
+    "items": {
+      "type": "string"
+    },
+    "default": [
+      "看图",
+      "识图",
+      "图片理解",
+      "理解图片",
+      "图片描述",
+      "描述图片",
+      "看一下图",
+      "看看图",
+      "看下图",
+      "这张图",
+      "这图",
+      "这个图",
+      "图片里",
+      "图片中",
+      "图里",
+      "图中",
+      "识别文字",
+      "提取文字",
+      "读一下",
+      "ocr",
+      "分析图片",
+      "分析一下",
+      "什么意思",
+      "什么梗"
+    ]
+  },
+  "direct_search_enabled": {
+    "description": "是否启用确定性搜索路由。开启后，搜索、新闻、最新信息请求会先获取证据，再按配置交给主模型整合或直接回复摘要。",
+    "type": "bool",
+    "default": true
+  },
+  "direct_search_engine": {
+    "description": "确定性搜索兜底时优先使用的搜索引擎：bing、baidu 或 duckduckgo。bing 会优先使用 RSS 并自动兜底到其他搜索源。",
+    "type": "string",
+    "default": "bing"
+  },
+  "direct_search_timeout_seconds": {
+    "description": "确定性搜索超时时间，单位秒。",
+    "type": "float",
+    "default": 18.0
+  },
+  "direct_search_max_chars": {
+    "description": "搜索结果最多提取字符数。主模型整合模式下会再次整理为结构化证据。",
+    "type": "int",
+    "default": 1800
+  },
+  "tavily_api_key": {
+    "description": "可选。Tavily API Key。留空时会自动读取 AstrBot 主配置 provider_settings.websearch_tavily_key 或环境变量 TAVILY_API_KEY。",
+    "type": "string",
+    "hint": "建议优先在 AstrBot 提供商/网页搜索配置里填写，不要把密钥提交到 Git。",
+    "default": ""
+  },
+  "tavily_api_keys": {
+    "description": "可选。多个 Tavily API Key，按顺序尝试。留空时使用 AstrBot 主配置。",
+    "type": "list",
+    "items": {
+      "type": "string"
+    },
+    "default": []
+  },
+  "route_private_without_wake": {
+    "description": "私聊中是否无需唤醒即可触发语义路由。",
+    "type": "bool",
+    "default": true
+  },
+  "route_group_only_when_wake_or_at": {
+    "description": "群聊中是否只在 @、唤醒或短时间续接机器人对话后触发，建议开启以避免误触发。",
+    "type": "bool",
+    "default": true
+  },
+  "stop_event_after_route": {
+    "description": "成功路由音乐等直接动作后是否阻止后续普通回复，建议开启，避免重复回复。",
+    "type": "bool",
+    "default": true
+  },
+  "min_confidence": {
+    "description": "自动路由最低置信度。",
+    "type": "float",
+    "default": 0.72
+  },
+  "cooldown_seconds": {
+    "description": "同一会话自动路由冷却时间。",
+    "type": "float",
+    "default": 3.0
+  },
+  "music_triggers": {
+    "description": "音乐播放触发词。",
+    "type": "list",
+    "items": {
+      "type": "string"
+    },
+    "default": [
+      "播放",
+      "播一下",
+      "放一下",
+      "放一首",
+      "放首",
+      "点歌",
+      "来一首",
+      "来首",
+      "听一下",
+      "想听",
+      "我要听",
+      "帮我放",
+      "给我放"
+    ]
+  },
+  "negative_patterns": {
+    "description": "出现这些短语时不触发自动调用。",
+    "type": "list",
+    "items": {
+      "type": "string"
+    },
+    "default": [
+      "不要播放",
+      "别播放",
+      "不要放",
+      "别放",
+      "不想听",
+      "不是要听",
+      "先别放"
+    ]
+  },
+  "context_enabled": {
+    "description": "是否启用按群和用户隔离的轻量上下文。",
+    "type": "bool",
+    "default": true
+  },
+  "inject_context_to_llm": {
+    "description": "是否把当前群和用户上下文、搜索证据、图片证据注入 LLM 请求。",
+    "type": "bool",
+    "default": true
+  },
+  "max_recent_messages_per_scope": {
+    "description": "每个群共享作用域和用户作用域保存的最近消息数。",
+    "type": "int",
+    "default": 24
+  },
+  "max_context_text_chars": {
+    "description": "每条上下文消息最大字符数。",
+    "type": "int",
+    "default": 900
+  },
+  "context_ttl_days": {
+    "description": "上下文保留天数。",
+    "type": "int",
+    "default": 30
+  },
+  "include_search_image_guidance": {
+    "description": "是否注入搜索/图片工具协调规则。",
+    "type": "bool",
+    "default": true
+  },
+  "search_tool_name": {
+    "description": "给 LLM 使用的搜索工具名称。默认 browser_search，由本插件注册。",
+    "type": "string",
+    "default": "browser_search"
+  },
+  "anysearch_enabled": {
+    "description": "是否将已安装的 AnySearch 用于新闻、时效事实、文档和资料对比。",
+    "type": "bool",
+    "default": true
+  },
+  "anysearch_timeout_seconds": {
+    "description": "AnySearch 请求超时时间（秒）；超时后自动回退到常规网页搜索。",
+    "type": "float",
+    "default": 12.0
+  },
+  "vision_provider_id": {
+    "description": "建议使用的视觉模型 provider id，也会写入提示中辅助模型选择。",
+    "type": "string",
+    "default": "google_gemini/gemini-flash-lite-latest"
+  },
+  "enable_llm_fallback": {
+    "description": "规则无法判断时是否调用大模型做模糊意图分类。默认关闭。",
+    "type": "bool",
+    "default": false
+  },
+  "llm_provider_id": {
+    "description": "用于模糊意图分类的 provider id，留空则使用当前会话模型。",
+    "type": "string",
+    "default": ""
+  },
+  "llm_timeout_seconds": {
+    "description": "LLM 模糊判断超时时间，单位秒。",
+    "type": "float",
+    "default": 15.0
+  },
+  "semantic_planner_enabled": {
+    "description": "在搜索或记忆等能力执行前，用快速模型解析用户意图。",
+    "type": "bool",
+    "default": true
+  },
+  "semantic_planner_provider_id": {
+    "description": "语义解析模型 provider id，未设置时使用控制面 FAST provider。",
+    "type": "string",
+    "default": "deepseek/deepseek-v4-flash"
+  },
+  "semantic_planner_timeout_seconds": {
+    "description": "语义解析最大等待时间，超时后回退规则路由。",
+    "type": "float",
+    "default": 3.0
+  },
+  "context_on_wake_required": {
+    "description": "明确唤醒或叫名时强制注入当前群共享上下文。",
+    "type": "bool",
+    "default": true
+  },
+  "debug": {
+    "description": "是否输出详细调试日志。",
+    "type": "bool",
+    "default": false
+  }
+}

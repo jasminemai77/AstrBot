@@ -5,9 +5,15 @@ from dataclasses import dataclass
 
 from astrbot.core import logger
 from astrbot.core.config.astrbot_config import AstrBotConfig
+from astrbot.core.operations.startup_stage_recorder import (
+    get_startup_stage_recorder,
+    is_current_process_listening_on_6199,
+)
 from astrbot.core.star.star_handler import EventType, star_handlers_registry, star_map
 from astrbot.core.utils.webhook_utils import ensure_platform_webhook_config
 
+from .controlled_outbound_sender import ControlledOutboundSender
+from .frozen_canary_sender import FrozenCanarySender
 from .platform import Platform, PlatformStatus
 from .register import platform_cls_map
 from .sources.webchat.webchat_adapter import WebChatAdapter
@@ -17,6 +23,7 @@ from .sources.webchat.webchat_adapter import WebChatAdapter
 class PlatformTasks:
     run: asyncio.Task
     wrapper: asyncio.Task
+    startup_watchdog: asyncio.Task | None = None
 
 
 class PlatformManager:
@@ -47,24 +54,110 @@ class PlatformManager:
         return sanitized, sanitized != platform_id
 
     def _start_platform_task(self, task_name: str, inst: Platform) -> None:
-        run_task = asyncio.create_task(inst.run(), name=task_name)
+        is_aiocqhttp = inst.meta().name == "aiocqhttp"
+        recorder = get_startup_stage_recorder()
+        if is_aiocqhttp:
+            recorder.record("S8_AIOCQHTTP_LISTENER_TASK_CREATED", "STARTED")
+        run_awaitable = inst.run()
+        run_task = asyncio.create_task(
+            self._run_platform_task(run_awaitable, is_aiocqhttp), name=task_name
+        )
+        if is_aiocqhttp:
+            recorder.record("S8_AIOCQHTTP_LISTENER_TASK_CREATED", "COMPLETED")
         wrapper_task = asyncio.create_task(
             self._task_wrapper(run_task, platform=inst),
             name=f"{task_name}_wrapper",
         )
+        startup_watchdog = None
+        if is_aiocqhttp and recorder.enabled:
+            startup_watchdog = asyncio.create_task(
+                self._watch_aiocqhttp_startup_task(run_task),
+                name=f"{task_name}_startup_watchdog",
+            )
         self._platform_tasks[inst.client_self_id] = PlatformTasks(
             run=run_task,
             wrapper=wrapper_task,
+            startup_watchdog=startup_watchdog,
+        )
+
+    async def _run_platform_task(self, run_awaitable, is_aiocqhttp: bool) -> None:
+        """Begin one platform coroutine while marking its actual task entry.
+
+        Args:
+            run_awaitable: The platform coroutine created by its adapter.
+            is_aiocqhttp: Whether this is the diagnostic listener task.
+        """
+
+        if is_aiocqhttp:
+            get_startup_stage_recorder().record(
+                "S9_AIOCQHTTP_LISTENER_BIND_STARTED", "STARTED"
+            )
+        await run_awaitable
+
+    async def _watch_aiocqhttp_startup_task(self, task: asyncio.Task) -> None:
+        """Observe an explicitly marked listener task without changing it.
+
+        Args:
+            task: The current aiocqhttp listener task.
+        """
+
+        recorder = get_startup_stage_recorder()
+        loop = asyncio.get_running_loop()
+        while not task.done():
+            port_listening = is_current_process_listening_on_6199()
+            recorder.record_listener_watchdog(
+                task_exists=True,
+                task_done=False,
+                task_cancelled=False,
+                task_exception_present=False,
+                event_loop_running=loop.is_running(),
+                port_6199_listening=port_listening,
+            )
+            if port_listening:
+                recorder.record("S10_LISTENER_6199_BOUND", "STARTED")
+                recorder.record("S10_LISTENER_6199_BOUND", "COMPLETED")
+                return
+            await asyncio.sleep(1)
+        cancelled = task.cancelled()
+        exception_present = False
+        if not cancelled:
+            try:
+                exception_present = task.exception() is not None
+            except asyncio.CancelledError:
+                cancelled = True
+        recorder.record_listener_watchdog(
+            task_exists=True,
+            task_done=True,
+            task_cancelled=cancelled,
+            task_exception_present=exception_present,
+            event_loop_running=loop.is_running(),
+            port_6199_listening=is_current_process_listening_on_6199(),
+        )
+        recorder.record(
+            "S9_AIOCQHTTP_LISTENER_BIND_STARTED",
+            "FAILED",
+            "LISTENER_TASK_CANCELLED"
+            if cancelled
+            else "LISTENER_TASK_FAILED"
+            if exception_present
+            else "LISTENER_BIND_FAILED",
         )
 
     async def _stop_platform_task(self, client_id: str) -> None:
         tasks = self._platform_tasks.pop(client_id, None)
         if not tasks:
             return
-        for task in (tasks.run, tasks.wrapper):
+        for task in (tasks.run, tasks.wrapper, tasks.startup_watchdog):
+            if task is None:
+                continue
             if not task.done():
                 task.cancel()
-        await asyncio.gather(tasks.run, tasks.wrapper, return_exceptions=True)
+        await asyncio.gather(
+            tasks.run,
+            tasks.wrapper,
+            *([tasks.startup_watchdog] if tasks.startup_watchdog else []),
+            return_exceptions=True,
+        )
 
     async def _terminate_inst_and_tasks(self, inst: Platform) -> None:
         client_id = inst.client_self_id
@@ -85,7 +178,27 @@ class PlatformManager:
             await self._stop_platform_task(client_id)
 
     async def initialize(self) -> None:
-        """初始化所有平台适配器"""
+        """Initialize configured platform adapters."""
+
+        recorder = get_startup_stage_recorder()
+        recorder.record("S6_PLATFORM_CONFIGURATION_CLASSIFIED", "STARTED")
+        try:
+            aiocqhttp_enabled = any(
+                item.get("type") == "aiocqhttp" and bool(item.get("enable"))
+                for item in self.platforms_config
+            )
+        except (AttributeError, TypeError):
+            recorder.record(
+                "S6_PLATFORM_CONFIGURATION_CLASSIFIED",
+                "FAILED",
+                "PLATFORM_CONFIGURATION_INVALID",
+            )
+        else:
+            recorder.record(
+                "S6_PLATFORM_CONFIGURATION_CLASSIFIED",
+                "COMPLETED" if aiocqhttp_enabled else "FAILED",
+                None if aiocqhttp_enabled else "PLATFORM_NOT_ENABLED",
+            )
         for platform in self.platforms_config:
             try:
                 if ensure_platform_webhook_config(platform):
@@ -207,7 +320,22 @@ class PlatformManager:
             )
             return
         cls_type = platform_cls_map[platform_config["type"]]
-        inst: Platform = cls_type(platform_config, self.settings, self.event_queue)
+        is_aiocqhttp = platform_config["type"] == "aiocqhttp"
+        recorder = get_startup_stage_recorder()
+        if is_aiocqhttp:
+            recorder.record("S7_AIOCQHTTP_PLATFORM_INSTANCE_CREATED", "STARTED")
+        try:
+            inst: Platform = cls_type(platform_config, self.settings, self.event_queue)
+        except Exception:
+            if is_aiocqhttp:
+                recorder.record(
+                    "S7_AIOCQHTTP_PLATFORM_INSTANCE_CREATED",
+                    "FAILED",
+                    "PLATFORM_INSTANCE_NOT_CREATED",
+                )
+            raise
+        if is_aiocqhttp:
+            recorder.record("S7_AIOCQHTTP_PLATFORM_INSTANCE_CREATED", "COMPLETED")
         self._inst_map[platform_config["id"]] = {
             "inst": inst,
             "client_id": inst.client_self_id,
@@ -305,6 +433,97 @@ class PlatformManager:
 
     def get_insts(self):
         return self.platform_insts
+
+    def resolve_gate3d_frozen_canary_sender(
+        self,
+        target: str,
+        runtime_fingerprint: str,
+        config_fingerprint: str,
+        *,
+        target_supplier=None,
+        runtime_fingerprint_supplier=None,
+        config_fingerprint_supplier=None,
+    ) -> FrozenCanarySender | None:
+        """Resolve one running aiocqhttp instance without sending a message."""
+
+        platform = self.gate3d_connected_aiocqhttp()
+        if platform is None:
+            return None
+        return FrozenCanarySender(
+            self,
+            platform,
+            target,
+            runtime_fingerprint,
+            config_fingerprint,
+            target_supplier or (lambda: target),
+            runtime_fingerprint_supplier or (lambda: runtime_fingerprint),
+            config_fingerprint_supplier or (lambda: config_fingerprint),
+        )
+
+    def resolve_controlled_outbound_sender(
+        self,
+        platform: Platform,
+        *,
+        runtime_instance_hash_supplier,
+        platform_binding_hash_supplier,
+        sender_binding_hash_supplier,
+        mode_controller,
+        authority=None,
+        campaign_active_supplier=None,
+    ) -> ControlledOutboundSender | None:
+        """Compose the sole controlled sender for an already-owned platform.
+
+        This resolver observes only an existing connected platform and never
+        creates a connection, an adapter, a delivery request, or a message.
+        """
+
+        if platform is not self.gate3d_connected_aiocqhttp():
+            return None
+        return ControlledOutboundSender(
+            self,
+            platform,
+            runtime_instance_hash_supplier=runtime_instance_hash_supplier,
+            platform_binding_hash_supplier=platform_binding_hash_supplier,
+            sender_binding_hash_supplier=sender_binding_hash_supplier,
+            mode_controller=mode_controller,
+            authority=authority,
+            campaign_active_supplier=campaign_active_supplier,
+        )
+
+    def gate3d_connected_aiocqhttp(self) -> Platform | None:
+        """Return the sole aiocqhttp instance only after OneBot connects.
+
+        The adapter already owns its reverse-WebSocket client collections. This
+        internal manager probe observes those existing collections without
+        creating a connection, sending a message, or changing adapter code.
+        """
+
+        try:
+            matches = [
+                item
+                for item in self.platform_insts
+                if item.meta().name == "aiocqhttp"
+                and item.status is PlatformStatus.RUNNING
+                and (
+                    bool(getattr(getattr(item, "bot", None), "_wsr_api_clients", {}))
+                    or bool(
+                        getattr(getattr(item, "bot", None), "_wsr_event_clients", set())
+                    )
+                )
+            ]
+        except (AttributeError, TypeError):
+            return None
+        return matches[0] if len(matches) == 1 else None
+
+    def is_gate3d_sender_current(self, sender: FrozenCanarySender | None) -> bool:
+        """Check whether a frozen sender still belongs to the connected instance."""
+
+        platform = self.gate3d_connected_aiocqhttp()
+        return bool(
+            platform is not None
+            and getattr(sender, "_manager", None) is self
+            and getattr(sender, "_platform", None) is platform
+        )
 
     def get_all_stats(self) -> dict:
         """获取所有平台的统计信息

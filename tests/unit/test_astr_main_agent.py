@@ -767,6 +767,9 @@ class TestEnsurePersonaAndSkills:
         mock_context.persona_manager.resolve_selected_persona = AsyncMock(
             return_value=("test-persona", persona, "test-persona", False)
         )
+        extras = {}
+        mock_event.get_extra.side_effect = lambda key, default=None: extras.get(key, default)
+        mock_event.set_extra.side_effect = extras.__setitem__
         mock_event.trace = MagicMock(record=MagicMock())
         req = ProviderRequest()
         req.conversation = MagicMock(persona_id=None)
@@ -775,6 +778,50 @@ class TestEnsurePersonaAndSkills:
 
         assert "You are helpful." in req.system_prompt
         assert "<astrbot_runtime_boundaries>" in req.system_prompt
+        assert extras["agent_persona_id"] == "test-persona"
+        assert extras["memory_persona_scope_source"] == "SESSION"
+        assert len(extras["memory_persona_scope_hash"]) == 16
+
+    @pytest.mark.asyncio
+    async def test_ensure_persona_from_friend_event(self, mock_event, mock_context):
+        module = ama
+        persona = {"name": "friend-persona", "prompt": "Friend persona."}
+        extras = {}
+        mock_event.get_extra.side_effect = lambda key, default=None: extras.get(key, default)
+        mock_event.set_extra.side_effect = extras.__setitem__
+        mock_event.persona = MagicMock(id="friend-persona")
+        mock_context.persona_manager.personas_v3 = [persona]
+        mock_context.persona_manager.get_persona_v3_by_id.return_value = persona
+        mock_context.persona_manager.resolve_selected_persona = AsyncMock(
+            return_value=("friend-persona", persona, None, False)
+        )
+        req = ProviderRequest()
+        req.conversation = MagicMock(persona_id=None)
+
+        await module._ensure_persona_and_skills(req, {}, mock_context, mock_event)
+
+        assert extras["agent_persona_id"] == "friend-persona"
+        assert extras["memory_persona_scope_source"] == "EVENT"
+
+    @pytest.mark.asyncio
+    async def test_ensure_persona_from_manager_default(self, mock_event, mock_context):
+        module = ama
+        persona = {"name": "atri", "prompt": "Default persona."}
+        extras = {}
+        mock_event.get_extra.side_effect = lambda key, default=None: extras.get(key, default)
+        mock_event.set_extra.side_effect = extras.__setitem__
+        mock_context.persona_manager.resolve_selected_persona = AsyncMock(
+            return_value=("atri", persona, None, False)
+        )
+        req = ProviderRequest()
+        req.conversation = MagicMock(persona_id=None)
+
+        await module._ensure_persona_and_skills(
+            req, {"default_personality": "atri"}, mock_context, mock_event
+        )
+
+        assert extras["memory_persona_scope_source"] == "BOUND_DEFAULT"
+        assert extras["memory_persona_scope_hash"]
 
     @pytest.mark.asyncio
     async def test_ensure_persona_from_conversation(self, mock_event, mock_context):

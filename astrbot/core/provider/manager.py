@@ -79,6 +79,8 @@ class ProviderManager:
         self._provider_change_hooks: list[
             Callable[[str, ProviderType, str | None], None]
         ] = []
+        self._after_provider_rebuild_hooks: list[Callable[..., object]] = []
+        self._provider_rebuild_generation = 0
         self._mcp_init_task: asyncio.Task | None = None
 
     def set_provider_change_callback(
@@ -95,6 +97,29 @@ class ProviderManager:
     ) -> None:
         if hook not in self._provider_change_hooks:
             self._provider_change_hooks.append(hook)
+
+    def register_after_provider_rebuild_hook(self, hook: Callable[..., object]) -> None:
+        """Register an async callback invoked after provider and MCP rebuild."""
+        if hook not in self._after_provider_rebuild_hooks:
+            self._after_provider_rebuild_hooks.append(hook)
+
+    async def _dispatch_after_provider_rebuild_hooks(self) -> None:
+        """Await all post-rebuild hooks before publishing runtime readiness."""
+        import inspect
+
+        self._provider_rebuild_generation += 1
+        for hook in list(self._after_provider_rebuild_hooks):
+            try:
+                result = hook(
+                    self,
+                    self.llm_tools,
+                    self._provider_rebuild_generation,
+                )
+                if inspect.isawaitable(result):
+                    await result
+            except Exception:
+                logger.error("provider_post_rebuild_hook_failed=true", exc_info=True)
+                raise
 
     def _notify_provider_changed(
         self,
@@ -275,6 +300,7 @@ class ProviderManager:
         return provider
 
     async def initialize(self) -> None:
+        self._log_memory_registry_snapshot("BEFORE_PROVIDER_REBUILD")
         # 逐个初始化提供商
         for provider_config in self.providers_config:
             try:
@@ -338,14 +364,37 @@ class ProviderManager:
         async def _init_mcp_clients_bg() -> None:
             try:
                 await self.llm_tools.init_mcp_clients()
+                await self._dispatch_after_provider_rebuild_hooks()
             except Exception:
                 logger.error("MCP init background task failed", exc_info=True)
+            finally:
+                self._log_memory_registry_snapshot("AFTER_PROVIDER_REBUILD")
 
         if self._mcp_init_task is None or self._mcp_init_task.done():
             self._mcp_init_task = asyncio.create_task(
                 _init_mcp_clients_bg(),
                 name="provider-manager:mcp-init",
             )
+
+    def _log_memory_registry_snapshot(self, stage: str) -> None:
+        """Log a safe live-registry snapshot around provider lifecycle work.
+
+        Args:
+            stage: Provider lifecycle stage identifier.
+        """
+        if not hasattr(self.llm_tools, "memory_tool_registry_summary"):
+            return
+        summary = self.llm_tools.memory_tool_registry_summary()
+        logger.info(
+            "memory_registry_snapshot_stage=%s func_tool_manager_instance_count=1 "
+            "canonical_manager_instance_hash=%s save_memory_active_count=%d "
+            "search_memory_active_count=%d memory_tool_name_collision=%s",
+            stage,
+            self.llm_tools._short_registration_hash(str(id(self.llm_tools))),
+            summary["save_memory_active_count"],
+            summary["search_memory_active_count"],
+            summary["memory_tool_name_collision"],
+        )
 
     def dynamic_import_provider(self, type: str) -> None:
         """动态导入提供商适配器模块

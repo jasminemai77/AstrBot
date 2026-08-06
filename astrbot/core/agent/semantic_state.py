@@ -80,19 +80,33 @@ def _normalize(text: str) -> str:
 
 @dataclass(slots=True)
 class SemanticState:
-    """A compact semantic snapshot attached to one message event."""
+    """A compact semantic snapshot attached to one message event.
 
+    Fields align with the Agent Control Plane contract so routing plugins
+    can consume normalized intents without re-parsing raw message text.
+    """
+
+    # Standard intent targets for capability matching
+    intent: str = "chat"
+    confidence: float = 0.0
+    entities: dict[str, str] = field(default_factory=dict)
+    references: list[str] = field(default_factory=list)
+    ambiguities: list[str] = field(default_factory=list)
+    tool_required: bool = False
+    preferred_capability_types: list[str] = field(default_factory=list)
+    functional_categories: list[str] = field(default_factory=list)
+    risk_level: str = "R3"
+    direct_execution_allowed: bool = False
+    source: str = "deterministic"
+
+    # Legacy fields preserved for backward compatibility
     goal: str = "conversation"
     dialogue_act: str = "chat"
-    intent: str = "chat"
-    entities: dict[str, str] = field(default_factory=dict)
     temporal_scope: str = "none"
-    references: list[str] = field(default_factory=list)
     emotional_context: str = "neutral"
     required_evidence: list[str] = field(default_factory=list)
     known_facts: list[str] = field(default_factory=list)
     uncertain_facts: list[str] = field(default_factory=list)
-    confidence: float = 0.0
     should_reply: bool = True
     should_search: bool = False
     should_use_memory: bool = False
@@ -233,6 +247,40 @@ def infer_semantic_state(
         or question
         and len(normalized) > 8
     )
+    # Populate new control-plane fields from deterministic signals
+    state.tool_required = bool(
+        state.should_search
+        or state.should_use_vision
+        or state.should_use_audio
+        or state.should_use_video
+        or state.intent == "tool_request"
+    )
+    if state.should_search:
+        state.preferred_capability_types.append("web_search")
+        state.functional_categories.append("search")
+        state.risk_level = "R2"
+    if state.should_use_vision:
+        state.preferred_capability_types.append("vision")
+        state.functional_categories.append("image_understanding")
+        state.risk_level = "R1"
+    if state.should_use_audio:
+        state.preferred_capability_types.append("audio")
+        state.functional_categories.append("unknown")
+        state.risk_level = "R1"
+    if state.should_use_video:
+        state.preferred_capability_types.append("video_processor")
+        state.functional_categories.append("unknown")
+        state.risk_level = "R1"
+    if state.should_use_memory:
+        state.preferred_capability_types.append("memory")
+        state.functional_categories.append("unknown")
+    if state.intent == "chat":
+        state.direct_execution_allowed = True
+        state.risk_level = "R3"
+    if state.intent == "context_followup":
+        state.preferred_capability_types.append("context")
+        state.functional_categories.append("chat")
+
     state.confidence = min(
         0.96,
         0.55

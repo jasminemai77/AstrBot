@@ -17,6 +17,7 @@ from astrbot.api.provider import Provider
 from astrbot.core.agent.message import AudioURLPart, ContentPart, ImageURLPart, TextPart
 from astrbot.core.exceptions import EmptyModelOutputError
 from astrbot.core.message.message_event_result import MessageChain
+from astrbot.core.operations.native_search_trace import native_search_trace
 from astrbot.core.provider.entities import LLMResponse, TokenUsage
 from astrbot.core.provider.func_tool_manager import ToolSet
 from astrbot.core.utils.media_utils import (
@@ -664,6 +665,24 @@ class ProviderGoogleGenAI(Provider):
         )
 
         model = payloads.get("model", self.get_model())
+        native_search = bool(self.provider_config.get("gm_native_search", False))
+        if native_search:
+            native_search_trace(
+                "NATIVE_PROVIDER_LOOKUP_END",
+                requested_provider_id=self.provider_config.get("id", ""),
+                provider_found=True,
+                provider_runtime_type=type(self).__name__,
+                provider_enabled=True,
+                provider_protocol="GEMINI_NATIVE",
+                model=model,
+                lookup_duration_ms=0,
+            )
+            native_search_trace(
+                "NATIVE_REQUEST_BUILD_BEGIN",
+                model=model,
+                protocol="GEMINI_NATIVE",
+                provider_id=self.provider_config.get("id", ""),
+            )
 
         modalities = ["TEXT"]
         if self.provider_config.get("gm_resp_image_modal", False):
@@ -697,6 +716,20 @@ class ProviderGoogleGenAI(Provider):
                     ),
                     retry_rate_limits=False,
                 )
+                if native_search:
+                    native_search_trace(
+                        "NATIVE_REQUEST_BUILD_END",
+                        model=model,
+                        request_created=True,
+                        protocol="GEMINI_NATIVE",
+                        content_count=len(conversation),
+                        system_instruction_present=system_instruction is not None,
+                        google_search_tool_present=bool(
+                            self.provider_config.get("gm_native_search", False)
+                        ),
+                        astrbot_function_tool_count=0,
+                        openai_tool_schema_present=False,
+                    )
                 logger.debug(f"genai result: {result}")
 
                 if not result.candidates:
@@ -747,6 +780,50 @@ class ProviderGoogleGenAI(Provider):
 
         llm_response = LLMResponse("assistant")
         llm_response.raw_completion = result
+        grounding = getattr(result.candidates[0], "grounding_metadata", None)
+        has_grounding = bool(
+            grounding
+            and (
+                getattr(grounding, "grounding_chunks", None)
+                or getattr(grounding, "grounding_supports", None)
+                or getattr(grounding, "web_search_queries", None)
+            )
+        )
+        logger.info(
+            "provider_call_canary_trace=true route_kind=%s selected_provider=%s "
+            "selected_model=%s provider_protocol=GEMINI_NATIVE "
+            "provider_call_started=true provider_call_succeeded=true "
+            "google_search_requested=%s grounding_metadata_present=%s "
+            "grounding_chunks_present=%s grounding_citations_present=%s",
+            "NATIVE_SEARCH" if native_search else "LEGACY",
+            self.provider_config.get("id", ""),
+            model,
+            native_search,
+            bool(grounding),
+            bool(getattr(grounding, "grounding_chunks", None)),
+            bool(
+                getattr(grounding, "grounding_chunks", None)
+                or getattr(grounding, "grounding_supports", None)
+            ),
+        )
+        if native_search:
+            native_search_trace(
+                "NATIVE_RESPONSE_PARSE_END",
+                candidate_count=len(result.candidates),
+                text_present=bool(getattr(result, "text", None)),
+                text_length=len(getattr(result, "text", "") or ""),
+                grounding_metadata_present=bool(grounding),
+                grounding_chunk_count=len(
+                    getattr(grounding, "grounding_chunks", None) or []
+                ),
+                grounding_support_count=len(
+                    getattr(grounding, "grounding_supports", None) or []
+                ),
+                citation_count=len(getattr(grounding, "grounding_chunks", None) or []),
+                parse_duration_ms=0,
+            )
+        if native_search and not has_grounding:
+            raise EmptyModelOutputError("NATIVE_SEARCH_GROUNDING_MISSING")
         llm_response.result_chain = self._process_content_parts(
             result.candidates[0],
             llm_response,

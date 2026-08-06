@@ -1448,6 +1448,330 @@ async def test_successful_required_tool_satisfies_route_without_correction_loop(
 
 
 @pytest.mark.asyncio
+async def test_online_debug_mode_isolates_required_tool_completion(
+    monkeypatch, runner, provider_request, mock_tool_executor, mock_hooks
+):
+    """Supervised online mode rejects required-tool routes before any invocation."""
+
+    monkeypatch.setenv("ASTRBOT_ONLINE_DEBUG_PRODUCTION", "1")
+    provider = SingleToolThenFinalProvider("test_tool", {"query": "test"})
+    event = MockEvent("test:FriendMessage:required_tool_isolated", "u1")
+    event.set_extra(
+        "agent_execution_policy",
+        {
+            "route": "standard",
+            "allowed_tools": ["test_tool"],
+            "tool_required": True,
+            "selected_tool": "test_tool",
+            "semantic_intent": "test",
+            "semantic_confidence": 1.0,
+            "max_steps": 3,
+            "tool_timeout_seconds": 5,
+        },
+    )
+
+    await runner.reset(
+        provider=provider,
+        request=provider_request,
+        run_context=ContextWrapper(context=MockAgentContext(event)),
+        tool_executor=mock_tool_executor,
+        agent_hooks=mock_hooks,
+        streaming=False,
+    )
+
+    responses = [response async for response in runner.step_until_done(3)]
+
+    assert event.get_extra("agent_required_tool_path_isolated") is True
+    assert event.get_extra("agent_control_tool_satisfied") is False
+    assert event.get_extra("agent_completion_status") == "UNSATISFIED"
+    assert provider.call_count == 0
+    assert len(responses) == 1
+    assert responses[0].type == "err"
+
+
+@pytest.mark.asyncio
+async def test_exact_output_completes_without_provider_or_tools(
+    runner, provider_request, mock_tool_executor, mock_hooks
+):
+    """A semantic exact-output contract bypasses model and tool execution."""
+    provider = MockProvider()
+    event = MockEvent("test:FriendMessage:exact_output", "u1")
+    exact_text = "状态：正常\n模式：在线验证\n结果：通过"
+    event.set_extra(
+        "response_contract",
+        {"type": "EXACT_OUTPUT", "text": exact_text},
+    )
+
+    await runner.reset(
+        provider=provider,
+        request=provider_request,
+        run_context=ContextWrapper(context=MockAgentContext(event)),
+        tool_executor=mock_tool_executor,
+        agent_hooks=mock_hooks,
+        streaming=False,
+    )
+
+    responses = [response async for response in runner.step_until_done(3)]
+
+    assert provider.call_count == 0
+    assert event.get_extra("agent_completion_status") == "SATISFIED"
+    assert event.get_extra("exact_output_branch_entered") is True
+    assert runner.get_final_llm_resp().completion_text == exact_text
+    assert "\\n" not in runner.get_final_llm_resp().completion_text
+    assert len(responses) == 1
+    assert responses[0].type == "llm_result"
+
+
+@pytest.mark.asyncio
+async def test_online_debug_mode_isolates_required_tool_direct_step(
+    monkeypatch, runner, provider_request, mock_tool_executor, mock_hooks
+):
+    """Test that the production Runner entrypoint cannot enter correction loops."""
+    monkeypatch.setenv("ASTRBOT_ONLINE_DEBUG_PRODUCTION", "1")
+    provider = SingleToolThenFinalProvider("test_tool", {"query": "test"})
+    event = MockEvent("test:FriendMessage:required_tool_direct_step", "u1")
+    event.set_extra(
+        "agent_execution_policy",
+        {
+            "route": "standard",
+            "allowed_tools": ["test_tool"],
+            "tool_required": True,
+            "selected_tool": "test_tool",
+            "semantic_intent": "test",
+            "semantic_confidence": 1.0,
+            "max_steps": 3,
+            "tool_timeout_seconds": 5,
+        },
+    )
+
+    await runner.reset(
+        provider=provider,
+        request=provider_request,
+        run_context=ContextWrapper(context=MockAgentContext(event)),
+        tool_executor=mock_tool_executor,
+        agent_hooks=mock_hooks,
+        streaming=False,
+    )
+
+    responses = [response async for response in runner.step()]
+
+    assert event.get_extra("agent_completion_status") == "UNSATISFIED"
+    assert provider.call_count == 0
+    assert runner._required_tool_corrections == 0
+    assert len(responses) == 1
+    assert [response async for response in runner.step()] == []
+
+
+@pytest.mark.asyncio
+async def test_online_debug_mode_allows_only_control_plane_image_tool(
+    monkeypatch, runner, provider_request, mock_tool_executor, mock_hooks
+):
+    """A validated image generator is the sole required-tool bypass."""
+    monkeypatch.setenv("ASTRBOT_ONLINE_DEBUG_PRODUCTION", "1")
+    provider = SingleToolThenFinalProvider("generate_image", {"prompt": "test"})
+    event = MockEvent("test:FriendMessage:allowed_image_tool", "u1")
+    event.set_extra(
+        "agent_execution_policy",
+        {
+            "route": "standard",
+            "allowed_tools": ["generate_image"],
+            "tool_required": True,
+            "selected_tool": "generate_image",
+            "semantic_intent": "image_generation",
+            "semantic_confidence": 1.0,
+            "max_steps": 3,
+            "tool_timeout_seconds": 5,
+        },
+    )
+    event.set_extra("online_debug_required_tool_allowlist", ["generate_image"])
+
+    await runner.reset(
+        provider=provider,
+        request=provider_request,
+        run_context=ContextWrapper(context=MockAgentContext(event)),
+        tool_executor=mock_tool_executor,
+        agent_hooks=mock_hooks,
+        streaming=False,
+    )
+
+    assert runner._online_debug_required_tool_allowed is True
+    assert runner._required_tool_path_isolated is False
+    assert event.get_extra("agent_required_tool_path_isolated") is None
+
+
+@pytest.mark.asyncio
+async def test_explicit_memory_tool_runs_without_provider_tool_call(
+    monkeypatch, runner, mock_hooks
+):
+    """Explicit Iris validation executes the authorized tool through Gateway."""
+
+    monkeypatch.setenv("ASTRBOT_ONLINE_DEBUG_PRODUCTION", "1")
+    provider = MockFailingProvider()
+    event = MockEvent("test:FriendMessage:explicit_memory", "u1")
+    event.set_extra(
+        "agent_execution_policy",
+        {
+            "route": "standard",
+            "allowed_tools": ["save_memory"],
+            "tool_required": True,
+            "selected_tool": "save_memory",
+            "semantic_intent": "memory_save",
+            "semantic_confidence": 1.0,
+            "max_steps": 3,
+            "tool_timeout_seconds": 5,
+        },
+    )
+    event.set_extra("online_debug_required_tool_allowlist", ["save_memory"])
+    event.set_extra(
+        "deterministic_memory_tool",
+        {"name": "save_memory", "arguments": {"content": "test fact"}},
+    )
+
+    class AllowMemoryHook(MockHooks):
+        async def on_tool_start(self, run_context, tool, tool_args):
+            await super().on_tool_start(run_context, tool, tool_args)
+            run_context.context.event.set_extra(
+                "agent_tool_authorization",
+                {"tool_name": tool.name, "allowed": True},
+            )
+
+    request = ProviderRequest(
+        prompt="save",
+        func_tool=ToolSet(
+            tools=[
+                FunctionTool(
+                    name="save_memory",
+                    description="Save one current-user memory.",
+                    parameters={
+                        "type": "object",
+                        "properties": {"content": {"type": "string"}},
+                        "required": ["content"],
+                    },
+                    handler=AsyncMock(),
+                )
+            ]
+        ),
+        contexts=[],
+    )
+    await runner.reset(
+        provider=provider,
+        request=request,
+        run_context=ContextWrapper(context=MockAgentContext(event)),
+        tool_executor=MockToolExecutor(),
+        agent_hooks=AllowMemoryHook(),
+        streaming=False,
+    )
+
+    responses = [response async for response in runner.step()]
+
+    assert provider.call_count == 0
+    assert event.get_extra("completion_status") == "SATISFIED"
+    assert event.get_extra("agent_control_tool_satisfied") is True
+    assert responses[-1].type == "llm_result"
+
+
+@pytest.mark.asyncio
+async def test_explicit_memory_resolves_iris_tool_from_global_manager(
+    monkeypatch, runner
+):
+    """The deterministic path resolves Iris when the request toolset is empty."""
+
+    monkeypatch.setenv("ASTRBOT_IRIS_EXPLICIT_MEMORY_TOOL_VALIDATION", "1")
+    provider = MockFailingProvider()
+    event = MockEvent("test:FriendMessage:explicit_memory_global", "u1")
+    event.set_extra(
+        "agent_execution_policy",
+        {
+            "route": "standard",
+            "allowed_tools": ["save_memory"],
+            "tool_required": True,
+            "selected_tool": "save_memory",
+            "max_steps": 3,
+            "tool_timeout_seconds": 5,
+        },
+    )
+    event.set_extra("online_debug_required_tool_allowlist", ["save_memory"])
+    event.set_extra("memory_authorization_snapshot_generation", 1)
+    event.set_extra(
+        "deterministic_memory_tool",
+        {"name": "save_memory", "arguments": {"content": "test fact"}},
+    )
+    iris_tool = FunctionTool(
+        name="save_memory",
+        description="Save one current-user memory.",
+        parameters={
+            "type": "object",
+            "properties": {"content": {"type": "string"}},
+            "required": ["content"],
+        },
+        handler=AsyncMock(),
+        handler_module_path="data.plugins.astrbot_plugin_iris_memory.main",
+    )
+    manager = SimpleNamespace(func_list=[iris_tool])
+    plugin_context = SimpleNamespace(get_llm_tool_manager=lambda: manager)
+    agent_context = MockAgentContext(event)
+    agent_context.context = plugin_context
+
+    class AllowMemoryHook(MockHooks):
+        async def on_tool_start(self, run_context, tool, tool_args):
+            del tool_args
+            run_context.context.event.set_extra(
+                "agent_tool_authorization",
+                {"tool_name": tool.name, "allowed": True},
+            )
+
+    await runner.reset(
+        provider=provider,
+        request=ProviderRequest(prompt="save", func_tool=None, contexts=[]),
+        run_context=ContextWrapper(context=agent_context),
+        tool_executor=MockToolExecutor(),
+        agent_hooks=AllowMemoryHook(),
+        streaming=False,
+    )
+
+    responses = [response async for response in runner.step()]
+
+    assert provider.call_count == 0
+    assert responses[-1].type == "llm_result"
+    assert event.get_extra("completion_status") == "SATISFIED"
+
+
+@pytest.mark.asyncio
+async def test_online_debug_mode_preserves_raw_required_flag_when_policy_is_invalid(
+    monkeypatch, runner, provider_request, mock_tool_executor, mock_hooks
+):
+    """A malformed policy cannot silently clear a semantic required-tool route."""
+
+    monkeypatch.setenv("ASTRBOT_ONLINE_DEBUG_PRODUCTION", "1")
+    provider = SingleToolThenFinalProvider("test_tool", {"query": "test"})
+    event = MockEvent("test:FriendMessage:invalid_required_policy", "u1")
+    event.set_extra(
+        "agent_execution_policy",
+        {
+            "route": "standard",
+            "tool_required": True,
+            "max_steps": "invalid",
+        },
+    )
+
+    await runner.reset(
+        provider=provider,
+        request=provider_request,
+        run_context=ContextWrapper(context=MockAgentContext(event)),
+        tool_executor=mock_tool_executor,
+        agent_hooks=mock_hooks,
+        streaming=False,
+    )
+
+    responses = [response async for response in runner.step_until_done(3)]
+
+    assert event.get_extra("agent_required_tool_path_isolated") is True
+    assert event.get_extra("agent_completion_status") == "UNSATISFIED"
+    assert provider.call_count == 0
+    assert len(responses) == 1
+
+
+@pytest.mark.asyncio
 async def test_skills_like_requery_passes_extra_user_content_parts():
     """skills-like 模式 re-query 时应传递 extra_user_content_parts（如 image_caption）"""
     from astrbot.core.agent.message import TextPart

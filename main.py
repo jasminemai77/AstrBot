@@ -8,7 +8,10 @@ from pathlib import Path
 
 import runtime_bootstrap
 
+from astrbot.core.utils.stdio import configure_windows_stdio
+
 runtime_bootstrap.initialize_runtime_bootstrap()
+configure_windows_stdio()
 
 DASHBOARD_RESET_PASSWORD_ENV = "ASTRBOT_RESET_DASHBOARD_PASSWORD"
 
@@ -197,6 +200,30 @@ async def check_dashboard_files(webui_dir: str | None = None):
 
 
 async def main_async(webui_dir_arg: str | None) -> None:
+    from astrbot.core.operations.startup_stage_recorder import (
+        get_startup_stage_recorder,
+    )
+
+    get_startup_stage_recorder().record("S2_EVENT_LOOP_STARTED", "STARTED")
+    get_startup_stage_recorder().record("S2_EVENT_LOOP_STARTED", "COMPLETED")
+    if os.environ.get("ASTRBOT_BASE_RUNTIME_LIVENESS_PROBE") == "1":
+        try:
+            import importlib.util
+
+            observer_path = (
+                Path(__file__).resolve().parent
+                / "scripts"
+                / "base_runtime_async_liveness_probe.py"
+            )
+            specification = importlib.util.spec_from_file_location(
+                "base_runtime_async_liveness_probe", observer_path
+            )
+            if specification is not None and specification.loader is not None:
+                observer_module = importlib.util.module_from_spec(specification)
+                specification.loader.exec_module(observer_module)
+                observer_module.start_if_enabled(asyncio.get_running_loop())
+        except Exception:
+            pass
     """主异步入口"""
     # 检查仪表板文件
     webui_dir = await check_dashboard_files(webui_dir_arg)
@@ -217,6 +244,14 @@ async def main_async(webui_dir_arg: str | None) -> None:
 
 
 if __name__ == "__main__":
+    from astrbot.core.operations.startup_stage_recorder import (
+        get_startup_stage_recorder,
+    )
+
+    get_startup_stage_recorder().record("S0_PROCESS_ENTRY", "STARTED")
+    get_startup_stage_recorder().record("S0_PROCESS_ENTRY", "COMPLETED")
+    get_startup_stage_recorder().record("S1_MAIN_MODULE_IMPORTED", "STARTED")
+    get_startup_stage_recorder().record("S1_MAIN_MODULE_IMPORTED", "COMPLETED")
     parser = argparse.ArgumentParser(description="AstrBot")
     parser.add_argument(
         "--webui-dir",

@@ -1,4 +1,4 @@
-param(
+﻿param(
     [switch]$CheckOnly,
     [switch]$FullCheck,
     [switch]$RuntimeCheck,
@@ -9,7 +9,15 @@ param(
     [switch]$PostRestartCheck,
     [switch]$PostRestartSmokeCheck,
     [switch]$FailOnWarn,
-    [switch]$StopExisting
+    [switch]$StopExisting,
+    [switch]$Gate3DPreflight,
+    [switch]$Gate3DTestRun,
+    [ValidateRange(15, 900)]
+    [int]$StartupTimeoutSeconds = 180,
+    [ValidateRange(15, 900)]
+    [int]$OneBotTimeoutSeconds = 120,
+    [ValidateRange(5, 300)]
+    [int]$ReadyTimeoutSeconds = 45
 )
 
 $ErrorActionPreference = "Stop"
@@ -294,11 +302,12 @@ function Format-ProcessSummary {
         [object]$ProcessInfo
     )
 
+    # Never print the raw command line here. It may contain tokens, URLs or
+    # other private launcher arguments. Only emit safe ownership booleans.
     $CommandLine = [string]$ProcessInfo.CommandLine
-    if ($CommandLine.Length -gt 140) {
-        $CommandLine = $CommandLine.Substring(0, 137) + "..."
-    }
-    return "PID $($ProcessInfo.ProcessId) ($($ProcessInfo.Name), PPID $($ProcessInfo.ParentProcessId)): $CommandLine"
+    $RepoMatch = $CommandLine.IndexOf($Root, [System.StringComparison]::OrdinalIgnoreCase) -ge 0
+    $MainMatch = $CommandLine.IndexOf("main.py", [System.StringComparison]::OrdinalIgnoreCase) -ge 0
+    return "PID $($ProcessInfo.ProcessId) ($($ProcessInfo.Name), PPID $($ProcessInfo.ParentProcessId), repo_match=$RepoMatch, main_py_match=$MainMatch, command_line_exposed=false)"
 }
 
 function Stop-ExistingAstrBotOwners {
@@ -545,8 +554,205 @@ if ($CheckOnly) {
     exit 0
 }
 
+function Get-Gate3dRuntimeDirectory {
+    $Resolver = "from astrbot.core.agent.secure_runtime_directory import resolve_gate3d_runtime_directory; print(resolve_gate3d_runtime_directory())"
+    if (Test-Path $PythonPath) {
+        $Directory = & $PythonPath -c $Resolver
+    }
+    else {
+        $Directory = & $UvPath run python -c $Resolver
+    }
+    if ($LASTEXITCODE -ne 0 -or -not $Directory) {
+        throw "Gate 3D secure runtime directory resolver failed."
+    }
+    return ([string]$Directory).Trim()
+}
+
+function Get-Gate3dReadyManifestStatus {
+    param(
+        [Parameter(Mandatory = $true)]
+        [int]$RuntimeProcessId
+    )
+
+    $RuntimeDirectory = Get-Gate3dRuntimeDirectory
+    $ReadyPath = Join-Path $RuntimeDirectory "ready.json"
+    if (-not (Test-Path -LiteralPath $ReadyPath)) {
+        return [pscustomobject]@{
+            Ready = $false
+            Reason = "MANIFEST_MISSING"
+            AclSafe = $false
+        }
+    }
+
+    try {
+        $Ready = Get-Content -LiteralPath $ReadyPath -Raw -Encoding UTF8 | ConvertFrom-Json -ErrorAction Stop
+        $NotExpired = [DateTimeOffset]::Parse([string]$Ready.expires_at).ToUniversalTime() -gt [DateTimeOffset]::UtcNow
+        $FieldsValid = (
+            [int]$Ready.schema_version -eq 1 -and
+            [int]$Ready.pid -eq $RuntimeProcessId -and
+            ([string]$Ready.runtime_fingerprint).Length -ge 16 -and
+            ([string]$Ready.source_fingerprint).Length -gt 0 -and
+            ([string]$Ready.config_fingerprint).Length -ge 16 -and
+            ([string]$Ready.platform_instance_identity_hash).Length -ge 16 -and
+            ([string]$Ready.target_safe_hash).Length -ge 16 -and
+            ([string]$Ready.message_safe_hash).Length -ge 16 -and
+            ([string]$Ready.activation_nonce).Length -ge 32 -and
+            $Ready.sender_ready -eq $true -and
+            $Ready.runtime_path_composed -eq $true -and
+            [int]$Ready.send_budget -eq 1 -and
+            [int]$Ready.retry_budget -eq 0 -and
+            [int]$Ready.timeout_seconds -eq 15 -and
+            $NotExpired
+        )
+        return [pscustomobject]@{
+            Ready = $FieldsValid
+            Reason = if (-not $FieldsValid) { "MANIFEST_INVALID_OR_STALE" } else { "READY" }
+            AclSafe = $FieldsValid
+        }
+    }
+    catch {
+        return [pscustomobject]@{
+            Ready = $false
+            Reason = "MANIFEST_PARSE_FAILED"
+            AclSafe = $false
+        }
+    }
+}
+
+function Get-Gate3dClassifiedStartFailure {
+    $LogPath = Join-Path $Root "data\logs\astrbot.log"
+    if (-not (Test-Path -LiteralPath $LogPath)) {
+        return ""
+    }
+    $Line = Get-Content -LiteralPath $LogPath -Tail 4000 -ErrorAction SilentlyContinue |
+        Where-Object { $_ -match "gate3d_file_transport_start=FAILED reason=([A-Z_]+)" } |
+        Select-Object -Last 1
+    if ($Line -match "reason=(RUNTIME_DIRECTORY_ACL_FAILED|READINESS_TEMP_WRITE_FAILED|READINESS_ATOMIC_REPLACE_FAILED|RUNTIME_BINDING_INVALID|FILE_WORKER_START_FAILED|UNEXPECTED_FILE_TRANSPORT_EXCEPTION)") {
+        return $Matches[1]
+    }
+    return ""
+}
+
+function Wait-Gate3dRuntimePreflight {
+    param(
+        [Parameter(Mandatory = $true)]
+        [System.Diagnostics.Process]$LauncherProcess
+    )
+
+    Write-Host "Waiting for AstrBot port 6199 (timeout ${StartupTimeoutSeconds}s)..." -ForegroundColor Cyan
+    $ListenerOwner = $null
+    $Deadline = (Get-Date).AddSeconds($StartupTimeoutSeconds)
+    do {
+        if ($LauncherProcess.HasExited) {
+            return "GATE_3D_RUNTIME_PROCESS_EXITED"
+        }
+        $Owner = Get-ListeningPortOwner -Port 6199
+        if ($Owner -and (Test-IsCurrentAstrBotProcess -ProcessId $Owner.ProcessId)) {
+            $ListenerOwner = $Owner
+            break
+        }
+        Start-Sleep -Seconds 1
+    } while ((Get-Date) -lt $Deadline)
+
+    if (-not $ListenerOwner) {
+        return "GATE_3D_RUNTIME_CONNECTION_NOT_READY"
+    }
+
+    Write-Host "AstrBot listener ready: PID $($ListenerOwner.ProcessId), command_line_exposed=false" -ForegroundColor Green
+    Write-Host "Waiting for the existing OneBot connection (timeout ${OneBotTimeoutSeconds}s)..." -ForegroundColor Cyan
+    $OneBotConnected = $false
+    $Deadline = (Get-Date).AddSeconds($OneBotTimeoutSeconds)
+    do {
+        $EstablishedCount = @(
+            Get-NetTCPConnection -LocalPort 6199 -State Established -ErrorAction SilentlyContinue |
+                Where-Object { $_.OwningProcess -eq $ListenerOwner.ProcessId }
+        ).Count
+        if ($EstablishedCount -eq 1) {
+            $OneBotConnected = $true
+            break
+        }
+        if (-not (Get-Process -Id $ListenerOwner.ProcessId -ErrorAction SilentlyContinue)) {
+            return "GATE_3D_RUNTIME_PROCESS_EXITED"
+        }
+        Start-Sleep -Seconds 1
+    } while ((Get-Date) -lt $Deadline)
+
+    if (-not $OneBotConnected) {
+        return "GATE_3D_RUNTIME_CONNECTION_NOT_READY"
+    }
+
+    Write-Host "OneBot connection ready. Waiting for Gate 3D ready.json (timeout ${ReadyTimeoutSeconds}s)..." -ForegroundColor Green
+    $Deadline = (Get-Date).AddSeconds($ReadyTimeoutSeconds)
+    $ManifestStatus = $null
+    do {
+        $ManifestStatus = Get-Gate3dReadyManifestStatus -RuntimeProcessId $ListenerOwner.ProcessId
+        if ($ManifestStatus.Ready) {
+            $RuntimeDirectory = Get-Gate3dRuntimeDirectory
+            $RequestPath = Join-Path $RuntimeDirectory "activate.request.json"
+            $ProcessingPath = Join-Path $RuntimeDirectory "activate.processing.json"
+            if ((Test-Path -LiteralPath $RequestPath) -or (Test-Path -LiteralPath $ProcessingPath)) {
+                return "GATE_3D_FILE_TRANSPORT_STALE_STATE_DETECTED"
+            }
+            return "GATE_3D_CANARY_RUNTIME_FILE_TRANSPORT_PREFLIGHT_READY"
+        }
+        Start-Sleep -Seconds 1
+    } while ((Get-Date) -lt $Deadline)
+
+    $Failure = Get-Gate3dClassifiedStartFailure
+    if ($Failure -eq "RUNTIME_DIRECTORY_ACL_FAILED") {
+        return "GATE_3D_FILE_TRANSPORT_WINDOWS_ACL_REMEDIATION_REQUIRED"
+    }
+    if ($Failure) {
+        return "GATE_3D_FILE_TRANSPORT_START_FAILED_$Failure"
+    }
+    return "GATE_3D_FILE_TRANSPORT_NOT_READY"
+}
+
 Invoke-CheckedCommand -FilePath $ConfigGuardCommand -Arguments $ConfigGuardArgs
 Invoke-CheckedCommand -FilePath $HealthCheckCommand -Arguments ($HealthCheckArgs + @("--skip-logs"))
 Assert-NoStaleAstrBotProcesses
 Assert-StartupPortsFree
+
+if ($Gate3DPreflight) {
+    Write-Host "Starting one AstrBot instance with Gate 3D zero-message preflight monitoring..." -ForegroundColor Cyan
+    $RuntimeProcess = Start-Process `
+        -FilePath $RuntimeCommand `
+        -ArgumentList $RuntimeArgs `
+        -WorkingDirectory $Root `
+        -NoNewWindow `
+        -PassThru
+
+    Write-Host "Launcher PID: $($RuntimeProcess.Id); command_line_exposed=false" -ForegroundColor Cyan
+    $PreflightResult = Wait-Gate3dRuntimePreflight -LauncherProcess $RuntimeProcess
+    Write-Host ""
+    if ($PreflightResult -eq "GATE_3D_CANARY_RUNTIME_FILE_TRANSPORT_PREFLIGHT_READY") {
+        Write-Host $PreflightResult -ForegroundColor Green
+    }
+    else {
+        Write-Host $PreflightResult -ForegroundColor Yellow
+        if ($PreflightResult -eq "GATE_3D_FILE_TRANSPORT_NOT_READY") {
+            Write-Host "AstrBot and OneBot are ready, but ready.json was not created. This points to the Lifecycle platform-connected rebind path, not the launcher." -ForegroundColor Yellow
+        }
+    }
+
+    if ($Gate3DTestRun) {
+        $Owner = Get-ListeningPortOwner -Port 6199
+        if ($Owner -and (Test-IsCurrentAstrBotProcess -ProcessId $Owner.ProcessId)) {
+            Stop-ExistingAstrBotOwners -Owners @($Owner)
+        }
+        elseif (-not $RuntimeProcess.HasExited) {
+            Stop-Process -Id $RuntimeProcess.Id -Force -ErrorAction SilentlyContinue
+        }
+        if ($PreflightResult -eq "GATE_3D_CANARY_RUNTIME_FILE_TRANSPORT_PREFLIGHT_READY") {
+            exit 0
+        }
+        exit 3
+    }
+
+    # Keep the console attached to the running AstrBot. The launcher does not
+    # create an activation request and never calls any send API.
+    Wait-Process -Id $RuntimeProcess.Id
+    exit $RuntimeProcess.ExitCode
+}
+
 Invoke-CheckedCommand -FilePath $RuntimeCommand -Arguments $RuntimeArgs

@@ -10,14 +10,19 @@ from collections.abc import Set as AbstractSet
 import mcp
 
 from astrbot import logger
+from astrbot.core.agent.claim_context import DeliverySurface
 from astrbot.core.agent.handoff import HandoffTool
 from astrbot.core.agent.job_manager import AgentJob, get_agent_job_manager
 from astrbot.core.agent.mcp_client import MCPTool
+from astrbot.core.agent.memory_pipeline_trace import (
+    object_hash as memory_trace_object_hash,
+)
+from astrbot.core.agent.memory_pipeline_trace import record as memory_trace_record
 from astrbot.core.agent.message import Message
 from astrbot.core.agent.run_context import ContextWrapper
+from astrbot.core.agent.terminal_delivery import execute_terminal_delivery
 from astrbot.core.agent.tool import FunctionTool, ToolOutcome, ToolSet
 from astrbot.core.agent.tool_executor import BaseFunctionToolExecutor
-from astrbot.core.agent.tool_gateway import ToolGateway
 from astrbot.core.astr_agent_context import AstrAgentContext
 from astrbot.core.astr_main_agent_resources import (
     BACKGROUND_TASK_RESULT_WOKE_SYSTEM_PROMPT,
@@ -158,16 +163,74 @@ class FunctionToolExecutor(BaseFunctionToolExecutor[AstrAgentContext]):
 
         elif tool.is_background_task:
             event = run_context.context.event
-            requester_id = (
-                f"{event.get_platform_id() or event.get_platform_name() or 'unknown'}:"
-                f"{event.get_sender_id() or 'unknown'}"
+            platform = (
+                getattr(event, "get_platform_id", lambda: None)()
+                or getattr(event, "get_platform_name", lambda: None)()
+                or "unknown"
             )
+            sender = getattr(event, "get_sender_id", lambda: None)() or "unknown"
+            requester_id = f"{platform}:{sender}"
 
             async def _run_in_background() -> ToolOutcome:
-                return await cls._execute_background(
+                final_outcome: ToolOutcome | None = None
+                async for item in cls._execute_background(
                     tool=tool,
                     run_context=run_context,
                     **tool_args,
+                ):
+                    if isinstance(item, ToolOutcome):
+                        final_outcome = item
+                    elif isinstance(item, mcp.types.CallToolResult):
+                        has_content = bool(item.content or item.structuredContent)
+                        final_outcome = ToolOutcome(
+                            status=(
+                                "failed"
+                                if item.isError
+                                else "success"
+                                if has_content
+                                else "empty"
+                            ),
+                            result_status=(
+                                "invalid"
+                                if item.isError
+                                else "valid"
+                                if has_content
+                                else "empty"
+                            ),
+                            result=item,
+                            retryable=bool(item.isError or not has_content),
+                            error_code=(
+                                "tool_error"
+                                if item.isError
+                                else "empty_result"
+                                if not has_content
+                                else ""
+                            ),
+                        )
+                    else:
+                        text = str(item).strip()
+                        final_outcome = ToolOutcome(
+                            status="success" if text else "empty",
+                            result_status="valid" if text else "empty",
+                            result=mcp.types.CallToolResult(
+                                content=[
+                                    mcp.types.TextContent(
+                                        type="text",
+                                        text=text
+                                        or "The tool returned an empty result.",
+                                    )
+                                ],
+                                isError=not bool(text),
+                            ),
+                            retryable=not bool(text),
+                            error_code="" if text else "empty_result",
+                        )
+                return final_outcome or ToolOutcome(
+                    status="empty",
+                    result_status="empty",
+                    retryable=True,
+                    error_code="empty_result",
+                    diagnostics="Background tool produced no result.",
                 )
 
             async def _notify_completion(
@@ -190,7 +253,12 @@ class FunctionToolExecutor(BaseFunctionToolExecutor[AstrAgentContext]):
                         f"后台任务 {completed.job_id} 未能完成："
                         f"{detail[:500] or completed.status}"
                     )
-                await event.send(MessageChain().message(message))
+                notification = MessageChain().message(message)
+                with event.agent_delivery_scope(
+                    DeliverySurface.BACKGROUND_NOTIFICATION,
+                    inherit_context=False,
+                ):
+                    await event.send(notification)
 
             job = await get_agent_job_manager().submit(
                 tool_name=tool.name,
@@ -204,15 +272,27 @@ class FunctionToolExecutor(BaseFunctionToolExecutor[AstrAgentContext]):
                 cancellable=bool(getattr(tool, "background_cancellable", True)),
                 on_complete=_notify_completion,
             )
+            job_id = str(job.job_id).strip()
+            if not job_id:
+                raise RuntimeError("background job submission returned an empty job_id")
+            raw_job_status = getattr(job.status, "value", job.status)
+            job_status = str(raw_job_status).strip().lower() or "unknown"
             text_content = mcp.types.TextContent(
                 type="text",
                 text=(
-                    f"Background task submitted. job_id={job.job_id}. "
+                    f"Background task submitted. job_id={job_id}. "
                     "Use agent_job_status or agent_job_result to inspect it."
                 ),
             )
-            yield mcp.types.CallToolResult(content=[text_content])
-
+            yield mcp.types.CallToolResult(
+                content=[text_content],
+                structuredContent={
+                    "kind": "background_job_submission",
+                    "background_submission": True,
+                    "job_id": job_id,
+                    "job_status": job_status,
+                },
+            )
             return
         else:
             async for r in cls._execute_local(tool, run_context, **tool_args):
@@ -503,77 +583,27 @@ class FunctionToolExecutor(BaseFunctionToolExecutor[AstrAgentContext]):
         tool: FunctionTool,
         run_context: ContextWrapper[AstrAgentContext],
         **tool_args,
-    ) -> ToolOutcome:
-        """Execute one background tool without starting a second Agent loop.
+    ) -> T.AsyncGenerator[ToolOutcome, None]:
+        """Execute a background job body through the raw local executor.
 
         Args:
             tool: Registered local function tool.
             run_context: Original authenticated Agent context.
             **tool_args: Schema-validated tool arguments.
 
-        Returns:
-            Last normalized tool outcome, or an explicit empty outcome.
+        Yields:
+            Raw local executor outcomes for the AgentJobManager.
         """
 
-        final_outcome: ToolOutcome | None = None
-        try:
-
-            async def local_executor(current_tool, current_context, **kwargs):
-                async for item in cls._execute_local(
-                    current_tool,
-                    current_context,
-                    tool_call_timeout=int(
-                        getattr(current_tool, "background_timeout_seconds", 120) or 120
-                    ),
-                    **kwargs,
-                ):
-                    yield item
-
-            async for r in ToolGateway.invoke(
-                local_executor,
-                tool,
-                run_context,
-                **tool_args,
-            ):
-                if isinstance(r, ToolOutcome):
-                    final_outcome = r
-                elif isinstance(r, mcp.types.CallToolResult):
-                    final_outcome = ToolOutcome(
-                        status=(
-                            "failed"
-                            if r.isError
-                            else "success"
-                            if r.content or r.structuredContent
-                            else "empty"
-                        ),
-                        result=r,
-                        retryable=bool(
-                            r.isError or not (r.content or r.structuredContent)
-                        ),
-                        error_code="tool_error" if r.isError else "",
-                    )
-        except Exception as e:
-            return ToolOutcome(
-                status="failed",
-                retryable=True,
-                error_code="background_execution_failed",
-                diagnostics=str(e)[:1000],
-                result=mcp.types.CallToolResult(
-                    content=[
-                        mcp.types.TextContent(
-                            type="text",
-                            text=f"Background task execution failed: {e!s}",
-                        )
-                    ],
-                    isError=True,
-                ),
-            )
-        return final_outcome or ToolOutcome(
-            status="empty",
-            retryable=True,
-            error_code="empty_result",
-            diagnostics="Background tool produced no normalized result.",
-        )
+        async for item in cls._execute_local(
+            tool,
+            run_context,
+            tool_call_timeout=int(
+                getattr(tool, "background_timeout_seconds", 120) or 120
+            ),
+            **tool_args,
+        ):
+            yield item
 
     @classmethod
     async def _wake_main_agent_for_background_result(
@@ -698,6 +728,17 @@ class FunctionToolExecutor(BaseFunctionToolExecutor[AstrAgentContext]):
         event = run_context.context.event
         if not event:
             raise ValueError("Event must be provided for local function tools.")
+        is_memory_tool = str(getattr(tool, "name", "")) in {
+            "save_memory",
+            "search_memory",
+        }
+        if is_memory_tool:
+            memory_trace_record(
+                event,
+                "EXECUTOR_ENTERED",
+                executor_input_tool_hash=memory_trace_object_hash(event, tool),
+                _increment="executor_invocation_count",
+            )
 
         is_override_call = False
         for ty in type(tool).mro():
@@ -737,13 +778,33 @@ class FunctionToolExecutor(BaseFunctionToolExecutor[AstrAgentContext]):
                     timeout=tool_call_timeout or run_context.tool_call_timeout,
                 )
                 if resp is not None:
-                    if isinstance(resp, mcp.types.CallToolResult):
+                    if isinstance(resp, ToolOutcome):
+                        if is_memory_tool:
+                            memory_trace_record(
+                                event,
+                                "EXECUTOR_RETURNING",
+                                executor_return_type=type(resp).__name__,
+                                handler_structured_type=(
+                                    type(resp.structured_content).__name__
+                                    if resp.structured_content is not None
+                                    else "MISSING"
+                                ),
+                            )
+                        yield resp
+                    elif isinstance(resp, mcp.types.CallToolResult):
                         has_content = bool(resp.content or resp.structuredContent)
                         yield ToolOutcome(
                             status=(
                                 "failed"
                                 if resp.isError
                                 else "success"
+                                if has_content
+                                else "empty"
+                            ),
+                            result_status=(
+                                "invalid"
+                                if resp.isError
+                                else "valid"
                                 if has_content
                                 else "empty"
                             ),
@@ -765,6 +826,7 @@ class FunctionToolExecutor(BaseFunctionToolExecutor[AstrAgentContext]):
                         )
                         yield ToolOutcome(
                             status="success" if text else "empty",
+                            result_status="valid" if text else "empty",
                             result=mcp.types.CallToolResult(
                                 content=[text_content], isError=not bool(text)
                             ),
@@ -772,7 +834,7 @@ class FunctionToolExecutor(BaseFunctionToolExecutor[AstrAgentContext]):
                             error_code="" if text else "empty_result",
                         )
                 else:
-                    direct_sent = (
+                    out_of_scope_direct = (
                         int(getattr(event, "_send_oper_count", 0) or 0)
                         > send_count_before
                     )
@@ -785,17 +847,38 @@ class FunctionToolExecutor(BaseFunctionToolExecutor[AstrAgentContext]):
                             terminal_marker = event.get_extra(
                                 "agent_control_terminal_sent"
                             )
-                        direct_sent = direct_sent or bool(terminal_marker)
+                        out_of_scope_direct = out_of_scope_direct or bool(
+                            terminal_marker
+                        )
+                    direct_sent = False
                     if res := run_context.context.event.get_result():
                         if res.chain:
                             try:
-                                await event.send(
-                                    MessageChain(
-                                        chain=res.chain,
-                                        type="tool_direct_result",
-                                    )
+                                direct_chain = MessageChain(
+                                    chain=res.chain,
+                                    type="tool_direct_result",
                                 )
-                                direct_sent = True
+                                request = event.build_terminal_delivery_request(
+                                    direct_chain
+                                )
+                                if request is not None:
+                                    # A current-Run Agent direct result is a
+                                    # terminal-equivalent delivery surface.
+                                    # Preserve its terminal marker without
+                                    # invoking a real adapter in SHADOW mode.
+                                    delivery_result = await execute_terminal_delivery(
+                                        request,
+                                        event.get_terminal_delivery_ledger(),
+                                    )
+                                    direct_sent = delivery_result.status in {
+                                        "CONFIRMED",
+                                        "DEDUPLICATED",
+                                    }
+                                else:
+                                    # OUT_OF_SCOPE_DIRECT: a direct chain without a
+                                    # current-Run ClaimContext must not be promoted
+                                    # to terminal delivery or trigger a real send.
+                                    out_of_scope_direct = True
                             except Exception as e:
                                 logger.error(
                                     f"Tool 直接发送消息失败: {e}",
@@ -821,6 +904,28 @@ class FunctionToolExecutor(BaseFunctionToolExecutor[AstrAgentContext]):
                             terminal=True,
                             side_effect_performed=True,
                         )
+                    elif out_of_scope_direct:
+                        yield ToolOutcome(
+                            status="empty",
+                            result=mcp.types.CallToolResult(
+                                content=[
+                                    mcp.types.TextContent(
+                                        type="text",
+                                        text=(
+                                            "A direct-send signal was outside the "
+                                            "current Agent Run delivery boundary."
+                                        ),
+                                    )
+                                ],
+                                isError=True,
+                            ),
+                            retryable=True,
+                            error_code="OUT_OF_SCOPE_DIRECT",
+                            diagnostics=(
+                                "Direct-send markers and unbound result chains "
+                                "cannot establish terminal delivery."
+                            ),
+                        )
                     else:
                         yield ToolOutcome(
                             status="empty",
@@ -841,9 +946,7 @@ class FunctionToolExecutor(BaseFunctionToolExecutor[AstrAgentContext]):
                             error_code="empty_result",
                         )
             except asyncio.TimeoutError:
-                raise Exception(
-                    f"tool {tool.name} execution timeout after {tool_call_timeout or run_context.tool_call_timeout} seconds.",
-                )
+                raise
             except StopAsyncIteration:
                 break
 
@@ -869,21 +972,7 @@ class FunctionToolExecutor(BaseFunctionToolExecutor[AstrAgentContext]):
         try:
             res = await tool.call(run_context, **tool_args)
         except asyncio.TimeoutError:
-            yield ToolOutcome(
-                status="failed",
-                retryable=True,
-                error_code="timeout",
-                diagnostics=f"MCP tool {tool.name} timed out.",
-                result=mcp.types.CallToolResult(
-                    content=[
-                        mcp.types.TextContent(
-                            type="text", text="error: MCP tool execution timed out."
-                        )
-                    ],
-                    isError=True,
-                ),
-            )
-            return
+            raise
         except Exception as exc:  # noqa: BLE001
             logger.exception("MCP tool %s failed", tool.name)
             message = str(exc)[:1000]
@@ -914,6 +1003,9 @@ class FunctionToolExecutor(BaseFunctionToolExecutor[AstrAgentContext]):
                 else "success"
                 if has_content
                 else "empty",
+                result_status=(
+                    "invalid" if res.isError else "valid" if has_content else "empty"
+                ),
                 result=res,
                 retryable=bool(res.isError or not has_content),
                 error_code=(
@@ -937,6 +1029,7 @@ class FunctionToolExecutor(BaseFunctionToolExecutor[AstrAgentContext]):
         )
         yield ToolOutcome(
             status="success" if text else "empty",
+            result_status="valid" if text else "empty",
             result=result,
             retryable=not bool(text),
             error_code="" if text else "empty_result",

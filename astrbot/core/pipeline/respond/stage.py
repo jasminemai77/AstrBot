@@ -6,9 +6,26 @@ from collections.abc import AsyncGenerator
 
 import astrbot.core.message.components as Comp
 from astrbot.core import logger
+from astrbot.core.agent.claim_context import (
+    CLAIM_CONTEXT_TRANSPORT_KEY,
+    DeliverySurface,
+)
+from astrbot.core.agent.route_execution_outcome import get_route_execution_outcome
+from astrbot.core.agent.route_execution_plan import (
+    RoutePlanState,
+    get_route_execution_plan,
+)
 from astrbot.core.agent.stream_controller import StreamController, StreamSignal
+from astrbot.core.agent.stream_delivery import (
+    cancel_stream,
+    complete_stream,
+    execute_stream_chunk,
+    fail_stream,
+)
+from astrbot.core.agent.terminal_delivery import execute_terminal_delivery
 from astrbot.core.message.components import BaseMessageComponent, ComponentType
 from astrbot.core.message.message_event_result import MessageChain, ResultContentType
+from astrbot.core.operations.native_search_trace import native_search_trace
 from astrbot.core.platform.astr_message_event import AstrMessageEvent
 from astrbot.core.star.star_handler import EventType
 from astrbot.core.utils.path_util import path_Mapping
@@ -108,6 +125,154 @@ class RespondStage(Stage):
         # random
         return random.uniform(self.interval[0], self.interval[1])
 
+    async def _send_terminal_chain(
+        self,
+        event: AstrMessageEvent,
+        chain: MessageChain,
+        *,
+        segment_index: int | None,
+        segment_count: int | None,
+    ) -> None:
+        """Send a normal reply, reserving SHADOW delivery for a Canary request.
+
+        Args:
+            event: Current message event.
+            chain: One already-derived non-stream terminal chain.
+            segment_index: Optional segment position for the legacy path.
+            segment_count: Optional total segment count for the legacy path.
+        """
+
+        route_plan, route_reason = get_route_execution_plan(event)
+        route_outcome = get_route_execution_outcome(event)
+        routed_delivery = route_plan is not None and route_plan.lifecycle_state is RoutePlanState.CONSUMED
+        if route_plan is not None and not routed_delivery:
+            logger.error("ROUTE_PLAN_DELIVERY_REJECTED reason=%s", route_reason or "ROUTE_PLAN_INVALID_STATE")
+            event.clear_result()
+            return
+        if routed_delivery and event.get_extra("delivery_committed", False):
+            native_search_trace("POST_TERMINAL_SEND_REJECTED", event, rejection_point="RESPOND_STAGE_ROUTED")
+            event.clear_result()
+            return
+        native_control = event.get_extra("native_search_control", {})
+        native_terminal_state = (
+            native_control.get("state") if isinstance(native_control, dict) else None
+        )
+        if event.get_extra("native_search_terminal_committed", False) or (
+            native_terminal_state in {"COMPLETED", "CONSUMED"}
+        ):
+            native_search_trace(
+                "POST_TERMINAL_SEND_REJECTED",
+                event,
+                rejection_point="RESPOND_STAGE",
+                visible_send_count=int(event.get_extra("visible_send_count", 0) or 0),
+            )
+            event.clear_result()
+            return
+        exact_reply_contract = event.get_extra("exact_reply_contract", None)
+        if isinstance(exact_reply_contract, dict):
+            expected_text = str(exact_reply_contract.get("expected_text", "") or "")
+            if not expected_text:
+                logger.error("Rejected an empty exact reply contract.")
+                return
+            chain = MessageChain().message(expected_text)
+            event.set_extra("exact_reply_terminal_transform", "SINGLE_PLAIN")
+        claim_response_bundle = getattr(event, "claim_visible_response_bundle", None)
+        if callable(claim_response_bundle):
+            if not claim_response_bundle():
+                logger.warning(
+                    "Suppressed a second visible response bundle for the current event."
+                )
+                return
+            event.set_extra("agent_response_bundle_claimed", True)
+        request = event.build_terminal_delivery_request(chain)
+        # An Agent ClaimContext accompanies ordinary Runner output as evidence
+        # metadata.  It is not itself an authorization to divert a normal
+        # passive reply into Gate 3B2's no-I/O SHADOW state machine.  The
+        # Canary runtime is the only producer of an explicit canary context.
+        if request is not None and request.canary_context is not None:
+            result = await execute_terminal_delivery(
+                request,
+                event.get_terminal_delivery_ledger(),
+            )
+            logger.info(
+                "Gate 3B2 SHADOW terminal delivery result: %s",
+                result.status,
+            )
+            return
+        routed_reserved = False
+        if routed_delivery:
+            routed_reserved = event.reserve_visible_delivery()
+            if not routed_reserved:
+                native_search_trace("POST_TERMINAL_SEND_REJECTED", event, rejection_point="RESPOND_STAGE_RESERVE")
+                event.clear_result()
+                return
+        with event.agent_delivery_scope(
+            DeliverySurface.TERMINAL_RESPONSE,
+            segment_index=segment_index,
+            segment_count=segment_count,
+        ):
+            native_search_trace(
+                "NATIVE_REPLY_SEND_BEGIN",
+                event,
+                send_attempted=True,
+                visible_send_count_before=0,
+            )
+            try:
+                await event.send(chain)
+            except Exception as exc:  # noqa: BLE001
+                native_search_trace(
+                    "NATIVE_REPLY_SEND_END",
+                    event,
+                    send_attempted=True,
+                    send_succeeded=False,
+                    platform_message_id_present=False,
+                    visible_send_count_after=0,
+                    unbound_outbound_count=0,
+                    exception_type=type(exc).__name__,
+                )
+                raise
+            if routed_delivery:
+                if not event.commit_visible_delivery():
+                    event.release_visible_delivery()
+                    raise RuntimeError("POST_TERMINAL_SECOND_SEND_COMMIT_REJECTED")
+                event.set_extra("route_delivery_committed", True)
+                if route_outcome is not None:
+                    event.set_extra("route_delivery_outcome_correlation", route_outcome.correlation_metadata())
+                event.set_extra("event_terminal_state", "COMPLETED")
+                event.stop_event()
+                native_search_trace(
+                    "EVENT_TERMINAL",
+                    event,
+                    terminal_state="COMPLETED",
+                    route_plan_id=route_plan.plan_id,
+                    delivery_committed=True,
+                )
+            native_search_trace(
+                "NATIVE_REPLY_SEND_END",
+                event,
+                send_attempted=True,
+                send_succeeded=True,
+                platform_message_id_present=False,
+                visible_send_count_after=1,
+                unbound_outbound_count=0,
+            )
+            native_search_trace(
+                "NATIVE_TERMINAL",
+                event,
+                terminal_state="REPLY_SENT",
+                state_before="COMPLETED",
+                state_after="CONSUMED",
+                event_consumed=True,
+                standard_pipeline_suppressed=True,
+                native_request_created=True,
+                native_dispatch_started=True,
+                native_response_received=True,
+                fallback_called=False,
+                reply_send_attempted=True,
+                reply_send_succeeded=True,
+                exception_type="NONE",
+            )
+
     async def _is_empty_message_chain(self, chain: list[BaseMessageComponent]) -> bool:
         """检查消息链是否为空
 
@@ -132,6 +297,9 @@ class RespondStage(Stage):
     def is_seg_reply_required(self, event: AstrMessageEvent) -> bool:
         """检查是否需要分段回复"""
         if not self.enable_seg:
+            return False
+        routed_plan, _ = get_route_execution_plan(event)
+        if routed_plan is not None:
             return False
 
         if (result := event.get_result()) is None:
@@ -233,7 +401,58 @@ class RespondStage(Stage):
                     elif frame.signal is StreamSignal.CANCEL:
                         yield MessageChain().message("回复已取消。")
 
-            await event.send_streaming(controlled_stream(), realtime_segmenting)
+            # A validated Agent Run is handled by the Gate 3B3 pure SHADOW
+            # boundary.  It deliberately consumes frames without calling the
+            # platform streaming API; ordinary unbound responses keep the
+            # pre-existing adapter path below.
+            if event.get_extra(CLAIM_CONTEXT_TRANSPORT_KEY) is not None:
+                sequence = 0
+                stream_identity = None
+                stream_failed = False
+                controller = StreamController(idle_timeout=15.0)
+                async for frame in controller.run(result.async_stream):
+                    event.set_extra("agent_stream_signal", frame.signal.value)
+                    if frame.signal is StreamSignal.DELTA and frame.payload is not None:
+                        request = event.build_stream_chunk_delivery_request(
+                            frame.payload, sequence
+                        )
+                        if request is None:
+                            logger.warning("Gate 3B3 rejected an unowned stream chunk.")
+                            break
+                        stream_identity = request.identity
+                        outcome = execute_stream_chunk(
+                            request, event.get_stream_delivery_ledger()
+                        )
+                        logger.info(
+                            "Gate 3B3 SHADOW stream chunk result: %s", outcome.status
+                        )
+                        if outcome.status.value == "ACCEPTED":
+                            sequence += 1
+                    elif (
+                        frame.signal is StreamSignal.CANCEL
+                        and stream_identity is not None
+                    ):
+                        cancel_stream(
+                            stream_identity, event.get_stream_delivery_ledger()
+                        )
+                    elif frame.signal is StreamSignal.ERROR:
+                        logger.warning("Gate 3B3 stream controller reported an error.")
+                        if stream_identity is not None:
+                            fail_stream(
+                                stream_identity, event.get_stream_delivery_ledger()
+                            )
+                            stream_failed = True
+                if stream_identity is not None and not stream_failed:
+                    complete_stream(stream_identity, event.get_stream_delivery_ledger())
+                return
+
+            surface = (
+                DeliverySurface.LIVE_TTS_OUTPUT
+                if event.consume_agent_live_tts_stream(result.async_stream)
+                else DeliverySurface.STREAMING_DELTA
+            )
+            with event.agent_delivery_scope(surface):
+                await event.send_streaming(controlled_stream(), realtime_segmenting)
             return
         if len(result.chain) > 0:
             # 检查路径映射
@@ -277,14 +496,35 @@ class RespondStage(Stage):
                         f"实际消息链为空, 跳过发送阶段。header_chain: {header_comps}, actual_chain: {result.chain}",
                     )
                     return
-                for comp in result.chain:
+                segment_count = len(result.chain)
+                for segment_index, comp in enumerate(result.chain):
                     i = await self._calc_comp_interval(comp)
                     await asyncio.sleep(i)
                     try:
                         if comp.type in need_separately:
-                            await event.send(result.derive([comp]))
+                            segment = result.derive([comp])
+                            await self._send_terminal_chain(
+                                event,
+                                segment,
+                                segment_index=(
+                                    segment_index if segment_count > 1 else None
+                                ),
+                                segment_count=segment_count
+                                if segment_count > 1
+                                else None,
+                            )
                         else:
-                            await event.send(result.derive([*header_comps, comp]))
+                            segment = result.derive([*header_comps, comp])
+                            await self._send_terminal_chain(
+                                event,
+                                segment,
+                                segment_index=(
+                                    segment_index if segment_count > 1 else None
+                                ),
+                                segment_count=segment_count
+                                if segment_count > 1
+                                else None,
+                            )
                             header_comps.clear()
                     except Exception as e:
                         logger.error(
@@ -306,10 +546,16 @@ class RespondStage(Stage):
                     need_separately,
                     modify_raw_chain=True,
                 )
-                for comp in sep_comps:
+                segment_count = len(sep_comps) + (1 if result.chain else 0)
+                for segment_index, comp in enumerate(sep_comps):
                     chain = result.derive([comp])
                     try:
-                        await event.send(chain)
+                        await self._send_terminal_chain(
+                            event,
+                            chain,
+                            segment_index=segment_index if segment_count > 1 else None,
+                            segment_count=segment_count if segment_count > 1 else None,
+                        )
                     except Exception as e:
                         logger.error(
                             f"发送消息链失败: chain = {chain}, error = {e}",
@@ -318,7 +564,12 @@ class RespondStage(Stage):
                 chain = result.derive(result.chain)
                 if result.chain and len(result.chain) > 0:
                     try:
-                        await event.send(chain)
+                        await self._send_terminal_chain(
+                            event,
+                            chain,
+                            segment_index=len(sep_comps) if sep_comps else None,
+                            segment_count=segment_count if sep_comps else None,
+                        )
                     except Exception as e:
                         logger.error(
                             f"发送消息链失败: chain = {chain}, error = {e}",

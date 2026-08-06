@@ -1,0 +1,191 @@
+{
+  "version": 1,
+  "description": "Natural-language capability registry. Keep this file as the source of truth for safe plugin routing.",
+  "safety": {
+    "allow_risks": ["safe", "low"],
+    "never_route_without_explicit_command": ["admin", "destructive", "configuration", "privacy"]
+  },
+  "capabilities": [
+    {
+      "id": "daily.news",
+      "plugin": "astrbot_plugin_dailyhub",
+      "method": "cmd_news",
+      "command": "新闻",
+      "arg_mode": "none",
+      "risk": "safe",
+      "triggers": ["今日新闻", "今天新闻", "每日新闻", "60秒新闻", "新闻热点", "给我看新闻"],
+      "exclude": ["搜索功能", "搜索关键词", "怎么搜索", "如何搜索"]
+    },
+    {
+      "id": "daily.ai_news",
+      "plugin": "astrbot_plugin_dailyhub",
+      "method": "cmd_ai",
+      "command": "ai日报",
+      "arg_mode": "none",
+      "risk": "safe",
+      "triggers": ["ai日报", "AI资讯", "人工智能资讯", "人工智能日报"]
+    },
+    {
+      "id": "daily.epic",
+      "plugin": "astrbot_plugin_dailyhub",
+      "method": "cmd_epic",
+      "command": "epic",
+      "arg_mode": "none",
+      "risk": "safe",
+      "triggers": ["epic免费游戏", "epic喜加一", "免费游戏领取"]
+    },
+    {
+      "id": "daily.it_news",
+      "plugin": "astrbot_plugin_dailyhub",
+      "method": "cmd_itnews",
+      "command": "it资讯",
+      "arg_mode": "none",
+      "risk": "safe",
+      "triggers": ["IT资讯", "IT新闻", "科技资讯"]
+    },
+    {
+      "id": "daily.it_hot",
+      "plugin": "astrbot_plugin_dailyhub",
+      "method": "cmd_ithome",
+      "command": "it热搜",
+      "arg_mode": "none",
+      "risk": "safe",
+      "triggers": ["IT热搜", "科技热搜"]
+    },
+    {
+      "id": "daily.gold",
+      "plugin": "astrbot_plugin_dailyhub",
+      "method": "cmd_gold",
+      "command": "金价",
+      "arg_mode": "none",
+      "risk": "safe",
+      "triggers": ["金价", "黄金价格", "黄金多少钱", "查黄金"]
+    },
+    {
+      "id": "daily.hot_search",
+      "plugin": "astrbot_plugin_dailyhub",
+      "method": "cmd_bili",
+      "command": "b站",
+      "arg_mode": "none",
+      "risk": "safe",
+      "triggers": ["B站热搜", "哔哩哔哩热搜", "b站热榜"]
+    },
+    {
+      "id": "essential.food",
+      "plugin": "astrbot_plugin_essential",
+      "method": "what_to_eat",
+      "command": "今天吃什么",
+      "arg_mode": "none",
+      "risk": "safe",
+      "triggers": ["今天吃什么", "吃什么好", "吃点什么", "午饭吃什么", "晚饭吃什么"]
+    },
+    {
+      "id": "essential.hitokoto",
+      "plugin": "astrbot_plugin_essential",
+      "method": "hitokoto",
+      "command": "一言",
+      "arg_mode": "none",
+      "risk": "safe",
+      "triggers": ["来一句一言", "给我一句话", "来句名言", "随机一句话"]
+    },
+    {
+      "id": "fortune.today",
+      "plugin": "astrbot_plugin_jrysprpr",
+      "method": "jrys_command_handler",
+      "command": "今日运势",
+      "arg_mode": "none",
+      "risk": "safe",
+      "triggers": ["今日运势", "今天运势", "看看运势", "算一下运势", "我的运势"]
+    },
+    {
+      "id": "tarot.spread",
+      "plugin": "astrbot_plugin_tarot",
+      "method": "divine_handler",
+      "command": "占卜",
+      "arg_mode": "positional",
+      "risk": "safe",
+      "triggers": ["帮我占卜", "占卜一下", "算一卦", "抽牌看看", "塔罗占卜"]
+    },
+    {
+      "id": "tarot.single",
+      "plugin": "astrbot_plugin_tarot",
+      "method": "onetime_divine_handler",
+      "command": "塔罗牌",
+      "arg_mode": "positional",
+      "risk": "safe",
+      "triggers": ["抽一张塔罗牌", "抽张塔罗", "单张塔罗", "来张塔罗牌"]
+    },
+    {
+      "id": "steam.price",
+      "plugin": "astrbot_plugin_steam_price_heybox",
+      "method": "steam_price_command",
+      "command": "steamprice",
+      "arg_mode": "positional",
+      "risk": "safe",
+      "triggers": ["查Steam价格", "查steam价格", "Steam多少钱", "游戏现在多少钱", "查游戏价格"]
+    },
+    {
+      "id": "project.tasks",
+      "plugin": "astrbot_plugin_project_assistant",
+      "method": "project_tasks",
+      "command": "项目任务",
+      "arg_mode": "event_text",
+      "risk": "low",
+      "triggers": ["帮我拆分任务", "把这个拆成任务", "拆一下任务", "整理成任务清单"]
+    },
+    {
+      "id": "project.risks",
+      "plugin": "astrbot_plugin_project_assistant",
+      "method": "project_risks",
+      "command": "项目风险",
+      "arg_mode": "event_text",
+      "risk": "low",
+      "triggers": ["帮我找风险", "分析一下风险", "提取风险", "看看有什么风险"]
+    },
+    {
+      "id": "project.summary",
+      "plugin": "astrbot_plugin_project_assistant",
+      "method": "project_summary",
+      "command": "项目总结",
+      "arg_mode": "event_text",
+      "risk": "low",
+      "triggers": ["总结一下这段", "帮我总结聊天", "整理一下刚才的内容", "做个项目总结"]
+    },
+    {
+      "id": "project.question",
+      "plugin": "astrbot_plugin_project_assistant",
+      "method": "project_question",
+      "command": "项目问",
+      "arg_mode": "event_text",
+      "risk": "low",
+      "triggers": ["从项目资料里找", "问一下项目资料", "项目资料里有没有", "根据项目记录回答"]
+    },
+    {
+      "id": "image.grayscale",
+      "plugin": "astrbot_plugin_image_processor",
+      "method": "grayscale",
+      "command": "图片灰度",
+      "arg_mode": "none",
+      "risk": "safe",
+      "triggers": ["把图片变灰度", "把图片变黑白", "把图变黑白", "图片转黑白", "图片灰度处理"]
+    },
+    {
+      "id": "image.invert",
+      "plugin": "astrbot_plugin_image_processor",
+      "method": "invert",
+      "command": "图片反色",
+      "arg_mode": "none",
+      "risk": "safe",
+      "triggers": ["把图片反色", "图片反色处理", "把图像颜色反过来"]
+    },
+    {
+      "id": "music.lyrics",
+      "plugin": "astrbot_plugin_music",
+      "method": "query_lyrics",
+      "command": "查歌词",
+      "arg_mode": "positional",
+      "risk": "safe",
+      "triggers": ["查一下歌词", "帮我找歌词", "这首歌歌词", "搜歌词"]
+    }
+  ]
+}

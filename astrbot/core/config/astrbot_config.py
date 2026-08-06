@@ -104,6 +104,35 @@ class AstrBotConfig(dict):
 
         self.update(conf)
 
+    @classmethod
+    def load_read_only(cls, config_path: str = ASTRBOT_CONFIG_PATH) -> dict:
+        """Load one AstrBot configuration without integrity migration or writes.
+
+        This is intentionally limited to operational preflight checks. Runtime
+        construction must continue to use ``AstrBotConfig(...)`` so its existing
+        integrity and migration behavior remains unchanged.
+
+        Args:
+            config_path: The authoritative configuration file to inspect.
+
+        Returns:
+            The parsed top-level configuration mapping.
+
+        Raises:
+            FileNotFoundError: If the configuration file does not exist.
+            ValueError: If the decoded configuration is not a mapping.
+            json.JSONDecodeError: If the configuration is malformed.
+            OSError: If the file cannot be read.
+        """
+        with open(config_path, encoding="utf-8-sig") as config_file:
+            conf_str = config_file.read()
+        if conf_str.startswith("\ufeff"):
+            conf_str = conf_str[1:]
+        conf = json.loads(conf_str)
+        if not isinstance(conf, dict):
+            raise ValueError("CONFIG_TOP_LEVEL_INVALID")
+        return conf
+
     def _reset_generated_dashboard_password(self, conf: dict) -> None:
         generated_password = self._resolve_initial_dashboard_password()
         conf["dashboard"]["pbkdf2_password"] = hash_dashboard_password(

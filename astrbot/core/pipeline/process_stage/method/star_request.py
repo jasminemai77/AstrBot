@@ -6,6 +6,7 @@ from typing import Any
 
 from astrbot.core import logger
 from astrbot.core.message.message_event_result import MessageEventResult
+from astrbot.core.operations.native_search_trace import native_search_trace
 from astrbot.core.platform.astr_message_event import AstrMessageEvent
 from astrbot.core.star.star import star_map
 from astrbot.core.star.star_handler import EventType, StarHandlerMetadata
@@ -34,6 +35,33 @@ class StarRequestSubStage(Stage):
             handlers_parsed_params = {}
 
         for handler in activated_handlers:
+            native_control = event.get_extra("native_search_control", {})
+            if isinstance(native_control, dict) and native_control.get("state") in {
+                "CLAIMED",
+                "DISPATCHING",
+                "COMPLETED",
+                "FALLBACK_DISPATCHING",
+                "CONSUMED",
+            }:
+                event.set_extra("standard_pipeline_suppressed", True)
+                event.set_extra("native_search_plugin_handlers_suppressed", True)
+                logger.info(
+                    "native_search_plugin_handlers_suppressed=true "
+                    "standard_pipeline_suppressed=true native_search_state=%s",
+                    native_control["state"],
+                )
+                native_search_trace(
+                    "STANDARD_PIPELINE_GUARD",
+                    event,
+                    entrypoint="method.star_request",
+                    native_state=native_control["state"],
+                    claim_present=True,
+                    suppression_requested=True,
+                    suppression_effective=True,
+                    provider_request_already_exists=False,
+                    returning_early=True,
+                )
+                break
             if event.is_stopped():
                 break
             params = handlers_parsed_params.get(handler.handler_full_name, {})
@@ -49,6 +77,30 @@ class StarRequestSubStage(Stage):
                 async for ret in wrapper:
                     yield ret
                 if event.is_stopped():
+                    break
+                native_control = event.get_extra("native_search_control", {})
+                if (
+                    isinstance(native_control, dict)
+                    and native_control.get("state") == "CLAIMED"
+                ):
+                    event.set_extra("standard_pipeline_suppressed", True)
+                    event.set_extra("native_search_plugin_handlers_suppressed", True)
+                    logger.info(
+                        "native_search_event_claimed=true "
+                        "standard_pipeline_suppressed=true "
+                        "native_search_state=CLAIMED"
+                    )
+                    native_search_trace(
+                        "STANDARD_PIPELINE_GUARD",
+                        event,
+                        entrypoint="method.star_request",
+                        native_state="CLAIMED",
+                        claim_present=True,
+                        suppression_requested=True,
+                        suppression_effective=True,
+                        provider_request_already_exists=False,
+                        returning_early=True,
+                    )
                     break
                 event.clear_result()  # 清除上一个 handler 的结果
             except Exception as e:

@@ -64,3 +64,17 @@ GenieData/
 .worktrees/
 
 dashboard/bun.lock
+
+data/cmd_config.json
+
+.pytest_tmp_concurrency/
+.pytest-gate5b-stage-*/
+.agents/
+.handoff_complete/
+.tmp-pycache-gate5b-stage/
+artifacts/
+ruff-runtime-result.txt
+1784951700
+start_astrbotbak.bat
+start_astrbotbak.ps1
+data/plugins/astrbot_plugin_semantic_router/__pycache__/

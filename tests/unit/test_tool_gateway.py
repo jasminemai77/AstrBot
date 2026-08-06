@@ -1,4 +1,5 @@
 import asyncio
+import uuid
 from types import SimpleNamespace
 
 import mcp
@@ -8,7 +9,7 @@ from pydantic import Field
 from astrbot.core.agent.evidence_store import AgentEvidenceStore
 from astrbot.core.agent.run_context import ContextWrapper
 from astrbot.core.agent.tool import FunctionTool
-from astrbot.core.agent.tool_gateway import ToolContractError, ToolGateway
+from astrbot.core.agent.tool_gateway import RunIdentity, ToolContractError, ToolGateway
 
 
 class _Event:
@@ -37,6 +38,36 @@ def _tool() -> FunctionTool:
         risk="R0",
         resource_group="realtime_search",
     )
+
+
+def _start_parent_run(store: AgentEvidenceStore, suffix: str) -> RunIdentity:
+    """Create a complete parent Run for a Gateway invocation test.
+
+    Args:
+        store: Temporary evidence store used by the test.
+        suffix: Unique suffix for the three Run identity fields.
+
+    Returns:
+        The validated identity of the created parent Run.
+    """
+
+    identity = RunIdentity(
+        trace_id=f"trace-{suffix}",
+        run_id=f"run-{suffix}",
+        runtime_instance_id=f"runtime-{suffix}",
+    )
+    created = store.start_run(
+        trace_id=identity.trace_id,
+        run_id=identity.run_id,
+        runtime_instance_id=identity.runtime_instance_id,
+        session_id=f"private:{suffix}",
+        principal_id="qq:test",
+        goal="test",
+        route="standard",
+        is_test=True,
+    )
+    assert created is True
+    return identity
 
 
 def test_tool_descriptor_rejects_empty_description() -> None:
@@ -75,14 +106,7 @@ async def test_tool_gateway_normalizes_empty_and_records_trace(
     monkeypatch.setattr(
         "astrbot.core.agent.tool_gateway.get_agent_evidence_store", lambda: store
     )
-    event.set_extra("agent_trace_id", "trace-test")
-    store.start_run(
-        trace_id="trace-test",
-        session_id="private:test",
-        principal_id="qq:test",
-        goal="read price",
-        route="standard",
-    )
+    identity = _start_parent_run(store, "test")
 
     async def executor(tool, run_context, **arguments):
         yield None
@@ -90,14 +114,15 @@ async def test_tool_gateway_normalizes_empty_and_records_trace(
     outcomes = [
         outcome
         async for outcome in ToolGateway.invoke(
-            executor, _tool(), context, symbol="gold"
+            executor, _tool(), context, run_identity=identity, symbol="gold"
         )
     ]
     assert len(outcomes) == 1
     assert outcomes[0].status == "empty"
     trace = store.get_trace("trace-test")
     assert trace is not None
-    assert trace["attempts"][0]["status"] == "empty"
+    assert trace["attempts"][0]["status"] == "completed"
+    assert trace["attempts"][0]["execution_status"] == "empty"
     assert trace["evidence"] == []
 
 
@@ -109,14 +134,7 @@ async def test_tool_gateway_records_success_evidence(tmp_path, monkeypatch) -> N
     monkeypatch.setattr(
         "astrbot.core.agent.tool_gateway.get_agent_evidence_store", lambda: store
     )
-    event.set_extra("agent_trace_id", "trace-success")
-    store.start_run(
-        trace_id="trace-success",
-        session_id="private:test",
-        principal_id="qq:test",
-        goal="read price",
-        route="standard",
-    )
+    identity = _start_parent_run(store, "success")
 
     async def executor(tool, run_context, **arguments):
         yield mcp.types.CallToolResult(
@@ -127,18 +145,19 @@ async def test_tool_gateway_records_success_evidence(tmp_path, monkeypatch) -> N
     outcomes = [
         outcome
         async for outcome in ToolGateway.invoke(
-            executor, _tool(), context, symbol="gold"
+            executor, _tool(), context, run_identity=identity, symbol="gold"
         )
     ]
     assert outcomes[0].status == "success"
     assert outcomes[0].evidence_ids
     assert outcomes[0].trace_id == "trace-success"
-    assert outcomes[0].attempt_id.startswith("attempt-")
+    assert uuid.UUID(outcomes[0].attempt_id)
     assert outcomes[0].arguments_hash
     assert outcomes[0].elapsed_ms >= 0
     trace = store.get_trace("trace-success")
     assert trace is not None
-    assert trace["attempts"][0]["status"] == "success"
+    assert trace["attempts"][0]["status"] == "completed"
+    assert trace["attempts"][0]["execution_status"] == "success"
     assert trace["evidence"][0]["source_url"] == "https://example.test/gold"
     assert "gold: 700" not in (tmp_path / "evidence.db").read_bytes().decode(
         "utf-8", errors="ignore"
@@ -149,20 +168,13 @@ async def test_tool_gateway_records_success_evidence(tmp_path, monkeypatch) -> N
 async def test_tool_gateway_breaks_repeated_failures(tmp_path, monkeypatch) -> None:
     event = _Event()
     context = ContextWrapper(context=SimpleNamespace(event=event))
-    event.set_extra("agent_trace_id", "trace-breaker")
     tool = _tool()
     tool.name = "breaker_test_tool"
     store = AgentEvidenceStore(tmp_path / "evidence.db")
     monkeypatch.setattr(
         "astrbot.core.agent.tool_gateway.get_agent_evidence_store", lambda: store
     )
-    store.start_run(
-        trace_id="trace-breaker",
-        session_id="private:test",
-        principal_id="qq:test",
-        goal="breaker",
-        route="standard",
-    )
+    identity = _start_parent_run(store, "breaker")
 
     async def executor(tool, run_context, **arguments):
         yield mcp.types.CallToolResult(
@@ -172,15 +184,21 @@ async def test_tool_gateway_breaks_repeated_failures(tmp_path, monkeypatch) -> N
 
     first = [
         item
-        async for item in ToolGateway.invoke(executor, tool, context, symbol="gold")
+        async for item in ToolGateway.invoke(
+            executor, tool, context, run_identity=identity, symbol="gold"
+        )
     ]
     second = [
         item
-        async for item in ToolGateway.invoke(executor, tool, context, symbol="gold")
+        async for item in ToolGateway.invoke(
+            executor, tool, context, run_identity=identity, symbol="gold"
+        )
     ]
     third = [
         item
-        async for item in ToolGateway.invoke(executor, tool, context, symbol="gold")
+        async for item in ToolGateway.invoke(
+            executor, tool, context, run_identity=identity, symbol="gold"
+        )
     ]
     assert first[0].status == "failed"
     assert second[0].status == "failed"
@@ -210,9 +228,12 @@ async def test_tool_gateway_bounds_fifty_plugin_calls(tmp_path, monkeypatch) -> 
         context = ContextWrapper(context=SimpleNamespace(event=event))
         tool = _tool()
         tool.name = f"bounded_tool_{index}"
+        identity = _start_parent_run(store, f"bounded-{index}")
         [
             item
-            async for item in ToolGateway.invoke(executor, tool, context, symbol="gold")
+            async for item in ToolGateway.invoke(
+                executor, tool, context, run_identity=identity, symbol="gold"
+            )
         ]
 
     await asyncio.gather(*(invoke_one(index) for index in range(50)))
@@ -249,6 +270,7 @@ async def test_tool_gateway_cancels_hung_executor_with_execution_deadline(
     tool = _tool()
     tool.name = "hung_tool"
     tool.timeout_seconds = 0.05
+    identity = _start_parent_run(store, "hung")
 
     async def executor(tool, run_context, **arguments):
         await asyncio.sleep(1)
@@ -256,7 +278,9 @@ async def test_tool_gateway_cancels_hung_executor_with_execution_deadline(
 
     outcomes = [
         item
-        async for item in ToolGateway.invoke(executor, tool, context, symbol="gold")
+        async for item in ToolGateway.invoke(
+            executor, tool, context, run_identity=identity, symbol="gold"
+        )
     ]
     assert outcomes[0].status == "timeout"
     assert outcomes[0].error_code == "tool_timeout"
@@ -277,6 +301,7 @@ async def test_tool_gateway_bounds_executor_initialization_wait(
     tool = _tool()
     tool.name = "slow_executor_initialization"
     tool.timeout_seconds = 0.05
+    identity = _start_parent_run(store, "executor-init")
 
     async def executor(tool, run_context, **arguments):
         await asyncio.sleep(1)
@@ -288,7 +313,9 @@ async def test_tool_gateway_bounds_executor_initialization_wait(
 
     outcomes = [
         item
-        async for item in ToolGateway.invoke(executor, tool, context, symbol="gold")
+        async for item in ToolGateway.invoke(
+            executor, tool, context, run_identity=identity, symbol="gold"
+        )
     ]
     assert outcomes[0].status == "timeout"
     assert outcomes[0].error_code == "tool_timeout"
@@ -307,6 +334,7 @@ async def test_tool_gateway_rejects_invalid_structured_output(
     context = ContextWrapper(context=SimpleNamespace(event=event))
     tool = _tool()
     tool.name = "structured_tool"
+    identity = _start_parent_run(store, "output")
     tool.output_schema = {
         "type": "object",
         "required": ["value"],
@@ -321,7 +349,9 @@ async def test_tool_gateway_rejects_invalid_structured_output(
 
     outcomes = [
         item
-        async for item in ToolGateway.invoke(executor, tool, context, symbol="gold")
+        async for item in ToolGateway.invoke(
+            executor, tool, context, run_identity=identity, symbol="gold"
+        )
     ]
     assert outcomes[0].status == "failed"
     assert outcomes[0].error_code == "invalid_output"

@@ -1,11 +1,11 @@
 import asyncio
 import re
 import time
-import traceback
 from collections.abc import AsyncGenerator
 from typing import Any
 
 from astrbot.core import logger
+from astrbot.core.agent.claim_context import ClaimType, DeliverySurface
 from astrbot.core.agent.message import Message
 from astrbot.core.agent.runners.tool_loop_agent_runner import ToolLoopAgentRunner
 from astrbot.core.astr_agent_context import AstrAgentContext
@@ -219,17 +219,29 @@ async def run_agent(
 
                     if msg_chain.type == "tool_direct_result":
                         # tool_direct_result 用于标记 llm tool 需要直接发送给用户的内容
-                        await astr_event.send(msg_chain)
+                        with astr_event.agent_delivery_scope(
+                            DeliverySurface.DIRECT_TOOL_DELIVERY
+                        ):
+                            await astr_event.send(msg_chain)
                         continue
                     if astr_event.get_platform_id() == "webchat":
-                        await astr_event.send(msg_chain)
+                        with astr_event.agent_delivery_scope(
+                            DeliverySurface.PROGRESS_TELEMETRY,
+                            claim_types=(ClaimType.PROGRESS_ONLY,),
+                        ):
+                            await astr_event.send(msg_chain)
                     elif show_tool_use and show_tool_call_result:
                         status_msg = _build_tool_result_status_message(
                             msg_chain, tool_name_by_call_id
                         )
-                        await astr_event.send(
-                            MessageChain(type="tool_call").message(status_msg)
+                        status_chain = MessageChain(type="tool_call").message(
+                            status_msg
                         )
+                        with astr_event.agent_delivery_scope(
+                            DeliverySurface.PROGRESS_TELEMETRY,
+                            claim_types=(ClaimType.PROGRESS_ONLY,),
+                        ):
+                            await astr_event.send(status_chain)
                     # 对于其他情况，暂时先不处理
                     continue
                 elif resp.type == "tool_call":
@@ -250,7 +262,11 @@ async def run_agent(
                     _record_tool_call_name(tool_info, tool_name_by_call_id)
 
                     if astr_event.get_platform_name() == "webchat":
-                        await astr_event.send(resp.data["chain"])
+                        with astr_event.agent_delivery_scope(
+                            DeliverySurface.PROGRESS_TELEMETRY,
+                            claim_types=(ClaimType.PROGRESS_ONLY,),
+                        ):
+                            await astr_event.send(resp.data["chain"])
                     elif show_tool_use:
                         if show_tool_call_result and isinstance(tool_info, dict):
                             # Delay tool status notification until tool_call_result.
@@ -258,7 +274,11 @@ async def run_agent(
                         chain = MessageChain(type="tool_call").message(
                             _build_tool_call_status_message(tool_info)
                         )
-                        await astr_event.send(chain)
+                        with astr_event.agent_delivery_scope(
+                            DeliverySurface.PROGRESS_TELEMETRY,
+                            claim_types=(ClaimType.PROGRESS_ONLY,),
+                        ):
+                            await astr_event.send(chain)
                     continue
                 elif resp.type == "llm_result":
                     chain = resp.data["chain"]
@@ -339,7 +359,7 @@ async def run_agent(
                     await stop_watcher
                 except asyncio.CancelledError:
                     pass
-            logger.error(traceback.format_exc())
+            logger.error("Agent execution failed: error_type=%s", type(e).__name__)
 
             custom_error_message = extract_persona_custom_error_message_from_event(
                 astr_event
@@ -349,11 +369,7 @@ async def run_agent(
             elif custom_error_message:
                 err_msg = custom_error_message
             else:
-                err_msg = (
-                    f"Error occurred during AI execution.\n"
-                    f"Error Type: {type(e).__name__}\n"
-                    f"Error Message: {str(e)}"
-                )
+                err_msg = "The request could not be completed."
 
             error_llm_response = LLMResponse(
                 role="err",
@@ -366,6 +382,14 @@ async def run_agent(
             except Exception:
                 logger.exception("Error in on_agent_done hook")
 
+            bundle_already_claimed = getattr(
+                astr_event, "has_visible_response_bundle", lambda: False
+            )()
+            if bundle_already_claimed:
+                logger.warning(
+                    "Suppressed an internal Agent failure after a visible response bundle."
+                )
+                return
             if agent_runner.streaming:
                 yield MessageChain().message(err_msg)
             else:
@@ -501,6 +525,7 @@ async def run_live_agent(
             if text:
                 comps.append(Json(data={"text": text}))
             chain = MessageChain(chain=comps, type="audio_chunk")
+            astr_event = agent_runner.run_context.context.event
             yield chain
 
     except Exception as e:
@@ -522,21 +547,24 @@ async def run_live_agent(
         astr_event = agent_runner.run_context.context.event
         if astr_event.get_platform_name() == "webchat":
             tts_duration = tts_end_time - tts_start_time
-            await astr_event.send(
-                MessageChain(
-                    type="tts_stats",
-                    chain=[
-                        Json(
-                            data={
-                                "tts_total_time": tts_duration,
-                                "tts_first_frame_time": tts_first_frame_time,
-                                "tts": tts_provider.meta().type,
-                                "chat_model": agent_runner.provider.get_model(),
-                            }
-                        )
-                    ],
-                )
+            stats_chain = MessageChain(
+                type="tts_stats",
+                chain=[
+                    Json(
+                        data={
+                            "tts_total_time": tts_duration,
+                            "tts_first_frame_time": tts_first_frame_time,
+                            "tts": tts_provider.meta().type,
+                            "chat_model": agent_runner.provider.get_model(),
+                        }
+                    )
+                ],
             )
+            with astr_event.agent_delivery_scope(
+                DeliverySurface.PROGRESS_TELEMETRY,
+                claim_types=(ClaimType.PROGRESS_ONLY,),
+            ):
+                await astr_event.send(stats_chain)
     except Exception as e:
         logger.error(f"发送 TTS 统计信息失败: {e}")
 

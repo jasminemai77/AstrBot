@@ -39,6 +39,7 @@ from astrbot.core.subagent_orchestrator import SubAgentOrchestrator
 from astrbot.core.utils.astrbot_path import get_astrbot_system_tmp_path
 
 from ..exceptions import ProviderNotFoundError
+from .extension_points import ExtensionPointRegistry
 from .filter.command import CommandFilter
 from .filter.regex import RegexFilter
 from .star import StarMetadata, star_map, star_registry
@@ -147,6 +148,7 @@ class Context:
         """事件队列。消息平台通过事件队列传递消息事件。"""
         self._config = config
         """AstrBot 默认配置"""
+        self._extension_point_registry = ExtensionPointRegistry()
         self._db = db
         """AstrBot 数据库"""
         self.provider_manager = provider_manager
@@ -352,6 +354,15 @@ class Context:
         """获取当前载入的所有插件 Metadata 的列表"""
         return star_registry
 
+    def get_extension_point_registry(self) -> ExtensionPointRegistry:
+        """Return the lifecycle-owned internal extension-point registry.
+
+        Returns:
+            Registry for explicit plugin-to-plugin extension calls.
+        """
+
+        return self._extension_point_registry
+
     def get_llm_tool_manager(self) -> FunctionToolManager:
         """获取 LLM Tool Manager，其用于管理注册的所有的 Function-calling tools"""
         return self.provider_manager.llm_tools
@@ -548,7 +559,6 @@ class Context:
         Note:
             如果工具已存在，会替换已存在的工具。
         """
-        tool_name = {tool.name for tool in self.provider_manager.llm_tools.func_list}
         module_path = ""
         for tool in tools:
             if not module_path:
@@ -560,7 +570,16 @@ class Context:
                 f"plugin(module_path {module_path}) added LLM tool: {tool.name}"
             )
 
-            if tool.name in tool_name:
+            if tool.name in {"save_memory", "search_memory"}:
+                self.provider_manager.llm_tools.register_tool_canonical(
+                    tool,
+                    registration_source="CONTEXT",
+                )
+                continue
+            if tool.name in {
+                registered_tool.name
+                for registered_tool in self.provider_manager.llm_tools.func_list
+            }:
                 logger.warning("替换已存在的 LLM 工具: " + tool.name)
                 self.provider_manager.llm_tools.remove_func(tool.name)
             self.provider_manager.llm_tools.func_list.append(tool)

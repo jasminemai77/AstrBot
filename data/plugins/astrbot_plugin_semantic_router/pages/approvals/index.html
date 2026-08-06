@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Agent 控制台</title>
+  <style>
+    :root { color-scheme: light dark; font-family: system-ui, sans-serif; }
+    body { margin: 0; padding: 24px; background: #f6f7fb; color: #202124; }
+    @media (prefers-color-scheme: dark) { body { background: #1b1c20; color: #eee; } }
+    h1 { margin: 0 0 8px; font-size: 22px; }
+    .hint { opacity: .72; margin-bottom: 18px; }
+    .card { background: rgba(255,255,255,.9); border-radius: 12px; padding: 16px; margin: 12px 0; box-shadow: 0 2px 12px #0001; }
+    @media (prefers-color-scheme: dark) { .card { background: #25262b; } }
+    .row { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; }
+    .meta { opacity: .78; font-size: 13px; }
+    .summary { white-space: pre-wrap; word-break: break-word; margin: 10px 0; }
+    button { border: 0; border-radius: 8px; padding: 8px 14px; cursor: pointer; }
+    .approve { background: #2f9e62; color: white; } .reject { background: #d9534f; color: white; }
+    .refresh { background: #4263eb; color: white; }
+    section { margin-top: 28px; }
+    section h2 { display: inline-block; margin: 0 12px 6px 0; font-size: 18px; }
+    #status { margin: 8px 0; min-height: 22px; }
+  </style>
+</head>
+<body>
+  <h1>Agent 控制台</h1>
+  <div class="hint">审批只绑定一次性 ID、请求者、工具和参数哈希；过期或参数变化都会失效。</div>
+  <div id="status"></div>
+  <section>
+    <h2>待审批操作</h2><button id="refresh" class="refresh">刷新</button>
+    <main id="items"></main>
+  </section>
+  <section>
+    <h2>最近长任务</h2>
+    <main id="jobs"></main>
+  </section>
+  <script src="./app.js"></script>
+</body>
+</html>

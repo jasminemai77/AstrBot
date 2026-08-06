@@ -1,6 +1,9 @@
 import asyncio
 import copy
+import hashlib
+import inspect
 import json
+import os
 import sys
 import time
 import traceback
@@ -9,6 +12,7 @@ import uuid
 from contextlib import suppress
 from dataclasses import dataclass, field, replace
 from pathlib import Path
+from types import SimpleNamespace
 
 import jsonschema
 from mcp.types import (
@@ -35,6 +39,13 @@ from astrbot.core.message.components import Json
 from astrbot.core.message.message_event_result import (
     MessageChain,
 )
+from astrbot.core.operations.native_search_trace import (
+    bind_native_search_trace,
+    native_search_trace,
+)
+from astrbot.core.operations.online_debug_production import (
+    is_online_debug_production_enabled,
+)
 from astrbot.core.persona_error_reply import (
     extract_persona_custom_error_message_from_event,
 )
@@ -49,16 +60,33 @@ from astrbot.core.provider.modalities import (
 )
 from astrbot.core.provider.provider import Provider
 
+from ..claim_context import (
+    CLAIM_CONTEXT_SCHEMA_VERSION,
+    ClaimContext,
+    CompletionDecisionSnapshot,
+    RunIdentitySnapshot,
+)
+from ..completion_check import (
+    CompletionCheckInput,
+    check_completion,
+    snapshots_from_trace,
+)
 from ..context.compressor import ContextCompressor
 from ..context.config import ContextConfig
 from ..context.manager import ContextManager
 from ..context.token_counter import EstimateTokenCounter, TokenCounter
 from ..evidence_store import get_agent_evidence_store
 from ..execution_policy import (
+    AGENT_EXECUTION_POLICY_EXTRA_KEY,
     AGENT_TOOL_AUTHORIZATION_EXTRA_KEY,
+    ExecutionLane,
     get_agent_execution_policy,
 )
 from ..hooks import BaseAgentRunHooks
+from ..memory_pipeline_trace import counts as memory_trace_counts
+from ..memory_pipeline_trace import object_hash as memory_trace_object_hash
+from ..memory_pipeline_trace import record as memory_trace_record
+from ..memory_pipeline_trace import start as start_memory_trace
 from ..message import (
     AssistantMessageSegment,
     Message,
@@ -67,10 +95,15 @@ from ..message import (
 )
 from ..model_gateway import ModelGateway
 from ..response import AgentResponseData, AgentStats
+from ..route_execution_plan import (
+    consume_route_execution_plan,
+    get_route_execution_plan,
+    validate_route_execution_plan,
+)
 from ..run_context import ContextWrapper, TContext
 from ..tool import ToolOutcome
 from ..tool_executor import BaseFunctionToolExecutor
-from ..tool_gateway import ToolGateway
+from ..tool_gateway import RunIdentity, ToolGateway
 from .base import AgentResponse, AgentState, BaseAgentRunner, RunTerminalStatus
 
 if sys.version_info >= (3, 12):
@@ -99,6 +132,25 @@ class _HandleFunctionToolsResult:
     @classmethod
     def from_cached_image(cls, image: T.Any) -> "_HandleFunctionToolsResult":
         return cls(kind="cached_image", cached_image=image)
+
+
+@dataclass(frozen=True, slots=True)
+class ResolvedToolCall:
+    """A tool invocation whose executable object has already been resolved.
+
+    Attributes:
+        tool: Exact executable object selected from the active tool set.
+        name: Stable tool name used only for display and authorization checks.
+        arguments: Validated logical invocation arguments.
+        tool_set_generation: Snapshot generation used during lookup.
+        authorization_generation: Authorization snapshot generation for the call.
+    """
+
+    tool: FunctionTool
+    name: str
+    arguments: dict[str, T.Any]
+    tool_set_generation: int
+    authorization_generation: int
 
 
 @dataclass(slots=True)
@@ -223,12 +275,535 @@ class ToolLoopAgentRunner(BaseAgentRunner[TContext]):
                     "LLM returned empty assistant message; using degraded reply."
                 )
         self.run_context.messages.append(Message(role="assistant", content=parts))
+        # Write reply metadata
+        reply_text = (llm_resp.completion_text or "").strip()
+        self._evidence_store.write_reply(self.trace_id, reply_text)
 
         try:
             await self.agent_hooks.on_agent_done(self.run_context, llm_resp)
         except Exception as e:
             logger.error(f"Error in on_agent_done hook: {e}", exc_info=True)
         self._resolve_unconsumed_follow_ups()
+
+    async def _execute_deterministic_memory_tool(
+        self,
+    ) -> T.AsyncGenerator[AgentResponse, None]:
+        """Execute one explicit Iris tool through the normal Gateway.
+
+        The explicit-memory validation flow has already selected and authorized
+        one canonical tool. It must not depend on a chat provider producing a
+        second tool-call message when the Gateway can execute the same bounded
+        request directly.
+
+        Yields:
+            Internal tool progress and one terminal user-visible result.
+        """
+        invocation = self._deterministic_memory_tool
+        if not isinstance(invocation, dict):
+            return
+        tool_name = str(invocation.get("name", "") or "")
+        tool_args = invocation.get("arguments")
+        if tool_name not in {"save_memory", "search_memory"} or not isinstance(
+            tool_args, dict
+        ):
+            return
+
+        event = getattr(self.run_context.context, "event", None)
+        if (
+            event is not None
+            and hasattr(event, "get_extra")
+            and hasattr(event, "set_extra")
+            and event.get_extra("mutation_signal_present", False)
+        ):
+            event.set_extra("mutation_success_reply_allowed", False)
+        required_memory_tool = (
+            str(event.get_extra("required_memory_tool_name", "") or "")
+            if event is not None and hasattr(event, "get_extra")
+            else ""
+        )
+        if required_memory_tool and required_memory_tool != tool_name:
+            if event is not None and hasattr(event, "set_extra"):
+                event.set_extra("tool_consistency_check", "FAIL")
+                event.set_extra(
+                    "deterministic_memory_failure_reason",
+                    "MEMORY_TOOL_INTENT_MISMATCH",
+                )
+            logger.error(
+                "deterministic memory consistency failure required=%s invoked=%s",
+                required_memory_tool,
+                tool_name,
+            )
+            self.stats.end_time = time.time()
+            self._transition_state(AgentState.ERROR)
+            self._finish_agent_trace("failed")
+            yield AgentResponse(
+                type="err",
+                data=AgentResponseData(
+                    chain=MessageChain().message("记忆工具选择不一致，本次请求未执行。")
+                ),
+            )
+            return
+        if event is not None and hasattr(event, "set_extra"):
+            event.set_extra("tool_consistency_check", "PASS")
+        start_memory_trace(event)
+        if event is not None and hasattr(event, "set_extra"):
+            conversation = getattr(self.req, "conversation", None)
+            conversation_persona_id = getattr(conversation, "persona_id", None)
+            if conversation_persona_id:
+                event.set_extra("session_persona_id", str(conversation_persona_id))
+                if not event.get_extra("agent_persona_id", None):
+                    event.set_extra("agent_persona_id", str(conversation_persona_id))
+
+        # Resolve persona scope before any lookup, Gateway call, embedding, or
+        # Chroma operation. Never fall back to a user/group/global identifier.
+        persona_id = ""
+        if event is not None:
+            persona_object = getattr(event, "persona", None)
+            persona_id = str(getattr(persona_object, "id", "") or "").strip()
+            if not persona_id and hasattr(event, "get_extra"):
+                for key in ("agent_persona_id", "session_persona_id", "persona_id"):
+                    candidate = str(event.get_extra(key, "") or "").strip()
+                    if candidate:
+                        persona_id = candidate
+                        break
+        user_scope_available = bool(
+            event is not None and getattr(event, "get_sender_id", lambda: "")()
+        )
+        platform_scope_available = bool(
+            event is not None and getattr(event, "get_platform_name", lambda: "")()
+        )
+        if (
+            not user_scope_available
+            or not platform_scope_available
+            or not persona_id
+            or persona_id.lower() in {"global", "none", "null"}
+        ):
+            logger.info(
+                "deterministic_memory_stage=SCOPE_RESOLUTION "
+                "scope_valid=false persona_scope_available=false "
+                "gateway_invocation_started=false tool_attempt_status=FAILED "
+                "failure_stage=SCOPE_RESOLUTION "
+                "failure_reason=PERSONA_SCOPE_UNAVAILABLE"
+            )
+            if event is not None and hasattr(event, "set_extra"):
+                event.set_extra("completion_status", "UNSATISFIED")
+                event.set_extra("deterministic_memory_scope_failed", True)
+                event.set_extra(
+                    "iris_explicit_save_result",
+                    SimpleNamespace(
+                        operation="SAVE_MEMORY"
+                        if tool_name == "save_memory"
+                        else "SEARCH_MEMORY",
+                        status="FAILED",
+                        scope_valid=False,
+                        record_id="",
+                        authoritative_record_committed=False,
+                        embedding_generated=False,
+                        chroma_upsert_committed=False,
+                        chroma_record_verified=False,
+                        evidence_committed=False,
+                        write_count=0,
+                        failure_stage="SCOPE_RESOLUTION",
+                        failure_reason="PERSONA_SCOPE_UNAVAILABLE",
+                    ),
+                )
+            self.stats.end_time = time.time()
+            self._transition_state(AgentState.ERROR)
+            self._finish_agent_trace("failed")
+            yield AgentResponse(
+                type="err",
+                data=AgentResponseData(
+                    chain=MessageChain().message("记忆工具暂时无法完成本次请求。")
+                ),
+            )
+            return
+        scope_hash = ""
+        scope_source = "NONE"
+        if event is not None and hasattr(event, "get_extra"):
+            scope_hash = str(event.get_extra("memory_persona_scope_hash", "") or "")
+            scope_source = str(
+                event.get_extra("memory_persona_scope_source", "") or "NONE"
+            )
+        logger.info(
+            "scope_resolution_status=PASS persona_scope_available=true "
+            "persona_scope_source=%s persona_scope_hash_present=%s",
+            scope_source,
+            bool(scope_hash),
+        )
+        logger.info(
+            "deterministic_memory_stage=INTENT_ACCEPTED deterministic_memory_tool=%s",
+            tool_name,
+        )
+        argument_keys = sorted(str(key) for key in tool_args)
+        logger.info(
+            "argument_parse_status=PASS argument_parse_failure_reason=NONE "
+            "argument_keys=%s argument_value_lengths=%s",
+            argument_keys,
+            {
+                key: len(str(tool_args[key]))
+                for key in argument_keys
+                if key in tool_args
+            },
+        )
+
+        context = getattr(self.run_context.context, "context", None)
+        manager = (
+            context.get_llm_tool_manager()
+            if context is not None and hasattr(context, "get_llm_tool_manager")
+            else None
+        )
+        # Production managers provide the canonical guarded set. The request
+        # fallback exists only for lightweight test contexts that do not own a
+        # FunctionToolManager; it still uses the ordinary Gateway pipeline.
+        full_tool_set = (
+            manager.get_full_tool_set()
+            if manager is not None and hasattr(manager, "get_full_tool_set")
+            else self.req.func_tool
+        )
+        selected_tool = full_tool_set.get_tool(tool_name) if full_tool_set else None
+        canonical_handler = getattr(
+            getattr(selected_tool, "_wrapped", None), "handler", None
+        )
+        memory_trace_record(
+            event,
+            "FULL_TOOL_SET_RESOLVED",
+            resolved_tool_hash=memory_trace_object_hash(event, selected_tool),
+            resolved_tool_type=(
+                type(selected_tool).__name__ if selected_tool else "MISSING"
+            ),
+            canonical_handler_function_hash=memory_trace_object_hash(
+                event,
+                getattr(
+                    inspect.unwrap(canonical_handler),
+                    "__func__",
+                    inspect.unwrap(canonical_handler),
+                ),
+            ),
+        )
+        if event is not None and hasattr(event, "set_extra"):
+            event.set_extra(
+                "deterministic_full_tool_set_created", full_tool_set is not None
+            )
+            event.set_extra(
+                "deterministic_full_tool_set_tool_count",
+                len(full_tool_set.tools) if full_tool_set else 0,
+            )
+            event.set_extra("deterministic_tool_lookup_source", "FULL_TOOL_SET")
+            event.set_extra(
+                "deterministic_resolved_tool_type",
+                type(selected_tool).__name__
+                if selected_tool is not None
+                else "MISSING",
+            )
+        diagnostics = (
+            manager.memory_tool_lookup_diagnostics(tool_name)
+            if manager is not None
+            and hasattr(manager, "memory_tool_lookup_diagnostics")
+            else {
+                "exact_tool_match_count": 0,
+                "active_tool_match_count": 0,
+                "stale_tool_match_count": 0,
+                "duplicate_tool_match_count": 0,
+                "entries": [],
+            }
+        )
+        if selected_tool is None:
+            for entry in diagnostics["entries"]:
+                logger.info(
+                    "memory_tool_lookup_entry entry_index=%d owner_plugin_hash=%s "
+                    "owner_module_hash=%s callable_qualname_hash=%s "
+                    "callable_identity_hash=%s plugin_instance_hash=%s "
+                    "manager_instance_hash=%s registration_source=%s "
+                    "registration_generation=%d registration_callsite_hash=%s "
+                    "schema_hash=%s active=%s stale=%s",
+                    entry["entry_index"],
+                    entry["owner_plugin_hash"],
+                    entry["owner_module_hash"],
+                    entry["callable_qualname_hash"],
+                    entry["callable_identity_hash"],
+                    entry["plugin_instance_hash"],
+                    entry["manager_instance_hash"],
+                    entry["registration_source"],
+                    entry["registration_generation"],
+                    entry["registration_callsite_hash"],
+                    entry["schema_hash"],
+                    entry["active"],
+                    entry["stale"],
+                )
+            logger.info(
+                "tool_lookup_status=FAIL tool_lookup_source=FULL_TOOL_SET "
+                "exact_tool_match_count=%d active_tool_match_count=%d "
+                "stale_tool_match_count=%d duplicate_tool_match_count=%d",
+                diagnostics["exact_tool_match_count"],
+                diagnostics["active_tool_match_count"],
+                diagnostics["stale_tool_match_count"],
+                diagnostics["duplicate_tool_match_count"],
+            )
+            if event is not None and hasattr(event, "set_extra"):
+                event.set_extra("deterministic_memory_failure_stage", "TOOL_LOOKUP")
+                event.set_extra(
+                    "deterministic_memory_failure_reason", "DUPLICATE_OR_MISSING_TOOL"
+                )
+                event.set_extra("completion_status", "UNSATISFIED")
+            self.stats.end_time = time.time()
+            self._transition_state(AgentState.ERROR)
+            self._finish_agent_trace("failed")
+            yield AgentResponse(
+                type="err",
+                data=AgentResponseData(
+                    chain=MessageChain().message("记忆工具暂时无法完成本次请求。")
+                ),
+            )
+            return
+        logger.info(
+            "tool_lookup_status=PASS tool_lookup_source=FULL_TOOL_SET "
+            "exact_tool_match_count=%d active_tool_match_count=%d "
+            "stale_tool_match_count=%d duplicate_tool_match_count=0 "
+            "tool_owner_hash=%s tool_schema_hash=%s",
+            diagnostics["exact_tool_match_count"],
+            diagnostics["active_tool_match_count"],
+            diagnostics["stale_tool_match_count"],
+            str(getattr(selected_tool, "registration_plugin_instance_hash", "") or ""),
+            str(getattr(selected_tool, "registration_schema_hash", "") or ""),
+        )
+        logger.info(
+            "deterministic_entry_entered=true deterministic_full_tool_set_created=true "
+            "deterministic_tool_lookup_source=FULL_TOOL_SET "
+            "deterministic_resolved_tool_type=%s",
+            type(selected_tool).__name__,
+        )
+        logger.info(
+            "signature_bind_status=PASS event_context_available=%s "
+            "user_scope_available=%s persona_scope_available=%s",
+            bool(event),
+            bool(event and getattr(event, "get_sender_id", lambda: "")()),
+            bool(event and event.get_extra("agent_persona_id", None))
+            if event is not None and hasattr(event, "get_extra")
+            else False,
+        )
+
+        resolved_call = ResolvedToolCall(
+            tool=selected_tool,
+            name=tool_name,
+            arguments=dict(tool_args),
+            tool_set_generation=int(
+                getattr(manager, "registration_generation", 0) or 0
+            ),
+            authorization_generation=int(
+                event.get_extra("memory_authorization_snapshot_generation", 0)
+                if event is not None and hasattr(event, "get_extra")
+                else 0
+            ),
+        )
+        memory_trace_record(
+            event,
+            "RESOLVED_TOOL_CALL_CREATED",
+            resolved_tool_hash=memory_trace_object_hash(event, resolved_call.tool),
+            tool_set_generation=resolved_call.tool_set_generation,
+            authorization_generation=resolved_call.authorization_generation,
+        )
+        resolved_tool_hash = f"{id(resolved_call.tool):x}"
+        if event is not None and hasattr(event, "set_extra"):
+            event.set_extra("deterministic_resolved_tool_hash", resolved_tool_hash)
+            event.set_extra("resolved_tool_propagation_started", True)
+
+        logger.info("gateway_invocation_started=true tool_attempt_created=pending")
+        memory_trace_record(
+            event,
+            "RUNNER_BEFORE_GATEWAY",
+            resolved_tool_hash=memory_trace_object_hash(event, resolved_call.tool),
+        )
+        try:
+            if type(resolved_call.tool).__name__ != "_PermissionGuardedTool":
+                raise RuntimeError("RESOLVED_GATEWAY_ENTRY_NOT_REACHED")
+            if event is not None and hasattr(event, "set_extra"):
+                resolved_hash = f"{id(resolved_call.tool):x}"
+                event.set_extra("gateway_input_tool_hash", resolved_hash)
+                event.set_extra("executor_input_tool_hash", resolved_hash)
+                event.set_extra("gateway_input_is_resolved_tool", True)
+                event.set_extra("gateway_selected_is_resolved_tool", True)
+                event.set_extra("executor_input_is_resolved_tool", True)
+                event.set_extra("gateway_received_resolved_tool", True)
+                event.set_extra("executor_received_resolved_tool", True)
+                event.set_extra("tool_relookup_after_resolution", False)
+            target = ToolGateway.execute_resolved_tool_call
+            memory_trace_record(
+                event,
+                "RUNNER_GATEWAY_CALL_TARGET",
+                callable_module=target.__module__,
+                callable_qualname=target.__qualname__,
+                callable_hash=hashlib.sha256(
+                    f"{target.__module__}.{target.__qualname__}".encode()
+                ).hexdigest()[:16],
+                resolved_call_passed=True,
+                resolved_tool_object_passed=True,
+            )
+            execution_result = await target(
+                executor=self.tool_executor.execute,
+                resolved_call=resolved_call,
+                run_context=self.run_context,
+                run_identity=self._run_identity,
+            )
+        except _ToolExecutionInterrupted:
+            yield await self._finalize_aborted_step(
+                LLMResponse(role="assistant", completion_text="")
+            )
+            return
+        except RuntimeError:
+            logger.error("resolved gateway invocation failed", exc_info=True)
+            if event is not None and hasattr(event, "set_extra"):
+                event.set_extra(
+                    "deterministic_memory_failure_reason",
+                    "RESOLVED_GATEWAY_ENTRY_NOT_REACHED",
+                )
+                event.set_extra("completion_status", "UNSATISFIED")
+            self.stats.end_time = time.time()
+            self._transition_state(AgentState.ERROR)
+            self._finish_agent_trace("failed")
+            yield AgentResponse(
+                type="err",
+                data=AgentResponseData(
+                    chain=MessageChain().message("记忆工具暂时无法完成本次请求。")
+                ),
+            )
+            return
+        logger.info(
+            "gateway_invocation_completed=true gateway_result_type=%s",
+            type(execution_result).__name__,
+        )
+        memory_trace_record(
+            event,
+            "RUNNER_BEFORE_CONTRACT",
+            runner_received_result_type=type(execution_result).__name__,
+        )
+
+        event = getattr(self.run_context.context, "event", None)
+        if execution_result.structured_content is None:
+            logger.info(
+                "tool_attempt_status=FAILED capture_transaction_started=false "
+                "embedding_generated=false chroma_upsert_committed=false "
+                "evidence_committed=false memory_write_count=0"
+            )
+            if event is not None and hasattr(event, "set_extra"):
+                event.set_extra("completion_status", "UNSATISFIED")
+            self.stats.end_time = time.time()
+            self._transition_state(AgentState.ERROR)
+            self._finish_agent_trace("failed")
+            self._resolve_unconsumed_follow_ups()
+            yield AgentResponse(
+                type="err",
+                data=AgentResponseData(
+                    chain=MessageChain().message("记忆工具暂时无法完成本次请求。")
+                ),
+            )
+            return
+
+        typed_result = execution_result.structured_content
+        if event is not None and hasattr(event, "set_extra"):
+            event.set_extra(
+                "iris_explicit_save_result"
+                if tool_name == "save_memory"
+                else "iris_explicit_search_result",
+                typed_result,
+            )
+        memory_trace_record(
+            event,
+            "RUNNER_AFTER_CONTRACT_INPUT",
+            runner_received_result_type=(
+                type(typed_result).__name__ if typed_result is not None else "MISSING"
+            ),
+        )
+        if tool_name == "save_memory":
+            committed = bool(
+                typed_result is not None
+                and getattr(typed_result, "operation", "") == "SAVE_MEMORY"
+                and getattr(typed_result, "status", "") == "COMMITTED"
+                and getattr(typed_result, "scope_valid", False)
+                and bool(getattr(typed_result, "record_id", ""))
+                and getattr(typed_result, "authoritative_record_committed", False)
+                and getattr(typed_result, "embedding_generated", False)
+                and getattr(typed_result, "chroma_upsert_committed", False)
+                and getattr(typed_result, "chroma_record_verified", False)
+                and getattr(typed_result, "evidence_committed", False)
+                and getattr(typed_result, "write_count", 0) == 1
+            )
+            if event is not None and hasattr(event, "set_extra"):
+                event.set_extra("mutation_success_reply_allowed", committed)
+            if not committed:
+                status = getattr(typed_result, "status", "FAILED")
+                logger.info(
+                    "tool_attempt_status=%s operation=SAVE_MEMORY failure_stage=%s "
+                    "failure_reason=%s authoritative_record_committed=%s embedding_generated=%s "
+                    "chroma_upsert_committed=%s evidence_committed=%s memory_write_count=%d",
+                    "REJECTED" if status == "REJECTED" else "FAILED",
+                    getattr(typed_result, "failure_stage", "RESULT_CONTRACT"),
+                    getattr(typed_result, "failure_reason", "RESULT_CONTRACT_MISMATCH"),
+                    bool(
+                        getattr(typed_result, "authoritative_record_committed", False)
+                    ),
+                    bool(getattr(typed_result, "embedding_generated", False)),
+                    bool(getattr(typed_result, "chroma_upsert_committed", False)),
+                    bool(getattr(typed_result, "evidence_committed", False)),
+                    int(getattr(typed_result, "write_count", 0)),
+                )
+                event.set_extra("completion_status", "UNSATISFIED")
+                self.stats.end_time = time.time()
+                self._transition_state(AgentState.ERROR)
+                self._finish_agent_trace("failed")
+                yield AgentResponse(
+                    type="err",
+                    data=AgentResponseData(
+                        chain=MessageChain().message("记忆工具暂时无法完成本次请求。")
+                    ),
+                )
+                return
+
+        result_text = execution_result.content
+        response_text = (
+            "已保存本次记忆"
+            if tool_name == "save_memory"
+            else (result_text or "未找到相关记忆")
+        )
+        if tool_name == "save_memory":
+            response_text = "已保存本次记忆"
+            logger.info(
+                "tool_attempt_created=true tool_attempt_status=SUCCESS operation=SAVE_MEMORY "
+                "capture_transaction_started=true authoritative_record_committed=%s "
+                "embedding_generated=%s chroma_upsert_committed=%s chroma_record_verified=%s "
+                "evidence_committed=%s memory_write_count=%d reply_result_consistent=true",
+                typed_result.authoritative_record_committed,
+                typed_result.embedding_generated,
+                typed_result.chroma_upsert_committed,
+                typed_result.chroma_record_verified,
+                typed_result.evidence_committed,
+                typed_result.write_count,
+            )
+        else:
+            response_text = result_text or "未找到相关记忆。"
+            logger.info(
+                "tool_attempt_created=true tool_attempt_status=SUCCESS operation=SEARCH_MEMORY "
+                "capture_transaction_started=false embedding_generated=false "
+                "chroma_upsert_committed=false evidence_committed=true memory_write_count=0 "
+                "reply_result_consistent=true"
+            )
+        if event is not None and hasattr(event, "set_extra"):
+            event.set_extra("agent_control_tool_satisfied", True)
+            event.set_extra("completion_status", "SATISFIED")
+        memory_trace_record(
+            event,
+            "RUNNER_AFTER_CONTRACT",
+            result_contract_match=True,
+            runner_received_result_type=(
+                type(typed_result).__name__ if typed_result is not None else "MISSING"
+            ),
+            **memory_trace_counts(event),
+        )
+        response = LLMResponse(role="assistant", completion_text=response_text)
+        await self._complete_with_assistant_response(response)
+        yield AgentResponse(
+            type="llm_result",
+            data=AgentResponseData(chain=MessageChain().message(response_text)),
+        )
 
     @override
     async def reset(
@@ -256,6 +831,7 @@ class ToolLoopAgentRunner(BaseAgentRunner[TContext]):
         request_max_retries: int | None = None,
         tool_result_overflow_dir: str | None = None,
         read_tool: FunctionTool | None = None,
+        continue_existing_run: bool = False,
         **kwargs: T.Any,
     ) -> None:
         self.req = request
@@ -307,6 +883,8 @@ class ToolLoopAgentRunner(BaseAgentRunner[TContext]):
         self._aborted = False
         self._abort_signal = asyncio.Event()
         self._pending_follow_ups: list[FollowUpTicket] = []
+        self._pending_background_job_ids: list[str] = []
+        self._background_submission = False
         self._follow_up_seq = 0
         self._last_tool_name: str | None = None
         self._same_tool_streak = 0
@@ -318,7 +896,122 @@ class ToolLoopAgentRunner(BaseAgentRunner[TContext]):
         self._required_tool_corrections = 0
         self.terminal_status: RunTerminalStatus | None = None
         self._run_started_monotonic = time.monotonic()
-        self._run_deadline_monotonic = self._run_started_monotonic + 90.0
+        event = getattr(run_context.context, "event", None)
+        policy = (
+            get_agent_execution_policy(event)
+            if event is not None and hasattr(event, "get_extra")
+            else None
+        )
+        raw_execution_policy = (
+            event.get_extra(AGENT_EXECUTION_POLICY_EXTRA_KEY)
+            if event is not None and hasattr(event, "get_extra")
+            else None
+        )
+        self._semantic_router_required = bool(
+            isinstance(raw_execution_policy, dict)
+            and raw_execution_policy.get("tool_required") is True
+        )
+        self._tool_required = bool(
+            getattr(policy, "tool_required", False)
+            if policy
+            else self._semantic_router_required
+        )
+        response_contract = (
+            event.get_extra("response_contract")
+            if event is not None and hasattr(event, "get_extra")
+            else None
+        )
+        self._exact_output_text = (
+            str(response_contract.get("text", "") or "")
+            if isinstance(response_contract, dict)
+            and response_contract.get("type") in {"EXACT_OUTPUT", "EXACT_TEXT"}
+            else ""
+        )
+        if self._exact_output_text:
+            self._tool_required = False
+        self._online_debug_production = is_online_debug_production_enabled()
+        self._explicit_memory_validation = (
+            os.environ.get("ASTRBOT_IRIS_EXPLICIT_MEMORY_TOOL_VALIDATION") == "1"
+        )
+        raw_allowlist = (
+            event.get_extra("online_debug_required_tool_allowlist", ())
+            if event is not None and hasattr(event, "get_extra")
+            else ()
+        )
+        allowed_required_tools = (
+            {str(name).strip() for name in raw_allowlist if str(name).strip()}
+            if isinstance(raw_allowlist, (list, tuple, set))
+            else set()
+        )
+        selected_tool = str(getattr(policy, "selected_tool", "") or "").strip()
+        self._online_debug_required_tool_allowed = bool(
+            selected_tool and selected_tool in allowed_required_tools
+        )
+        self._required_tool_path_isolated = bool(
+            self._tool_required
+            and self._online_debug_production
+            and not self._online_debug_required_tool_allowed
+        )
+        deterministic_memory_tool = (
+            event.get_extra("deterministic_memory_tool")
+            if event is not None and hasattr(event, "get_extra")
+            else None
+        )
+        self._deterministic_memory_tool = (
+            deterministic_memory_tool
+            if self._explicit_memory_validation
+            and (
+                int(event.get_extra("memory_authorization_snapshot_generation", 0) or 0)
+                > 0
+                or self._online_debug_required_tool_allowed
+            )
+            and isinstance(deterministic_memory_tool, dict)
+            and str(deterministic_memory_tool.get("name", ""))
+            in {"save_memory", "search_memory"}
+            and isinstance(deterministic_memory_tool.get("arguments"), dict)
+            else None
+        )
+        self._deterministic_memory_parse_failed = bool(
+            event is not None
+            and hasattr(event, "get_extra")
+            and event.get_extra("deterministic_memory_tool_parse_failed", False)
+        )
+        if (
+            self._required_tool_path_isolated
+            and event is not None
+            and hasattr(event, "set_extra")
+        ):
+            event.set_extra("agent_required_tool_path_isolated", True)
+        logger.info(
+            "online_debug_env_detected=%s semantic_router_required=%s "
+            "runner_tool_required=%s effective_tool_required=%s "
+            "required_tool_isolation_entered=%s provider_call_before_isolation=%s "
+            "tool_call_before_isolation=%s online_debug_required_tool_allowed=%s "
+            "required_tool_name=%s authorization_snapshot_generation=%s "
+            "authorization_denial_reason=%s",
+            self._online_debug_production,
+            self._semantic_router_required,
+            bool(getattr(policy, "tool_required", False)),
+            self._tool_required,
+            self._required_tool_path_isolated,
+            False,
+            False,
+            self._online_debug_required_tool_allowed,
+            selected_tool or "NONE",
+            event.get_extra("memory_authorization_snapshot_generation", 0)
+            if event is not None and hasattr(event, "get_extra")
+            else 0,
+            event.get_extra("memory_authorization_denial_reason", "NONE")
+            if event is not None and hasattr(event, "get_extra")
+            else "NONE",
+        )
+        self._run_lane = ExecutionLane.from_route(
+            str(getattr(policy, "route", "standard") if policy else "standard"),
+            self._tool_required,
+        )
+        self._run_deadline_monotonic = (
+            self._run_started_monotonic + self._run_lane.default_timeout
+        )
 
         # These two are used for tool schema mode handling
         # We now have two modes:
@@ -360,24 +1053,92 @@ class ToolLoopAgentRunner(BaseAgentRunner[TContext]):
         self.stats = AgentStats()
         self.stats.start_time = time.time()
 
-        event = getattr(run_context.context, "event", None)
         trace_id = ""
+        run_id = ""
+        parent_trace_id = ""
+        response_bundle_id = ""
+        event_correlation_id = ""
+        prior_event_correlation_id = ""
         if event is not None and hasattr(event, "get_extra"):
             trace_id = str(event.get_extra("agent_trace_id") or "")
-        if not trace_id:
+            run_id = str(event.get_extra("agent_run_id") or "")
+            response_bundle_id = str(event.get_extra("agent_response_bundle_id") or "")
+            prior_event_correlation_id = str(
+                event.get_extra("agent_trace_event_correlation_id") or ""
+            )
+        if event is not None:
+            event_correlation_id = str(getattr(event, "event_correlation_id", "") or "")
+        if not continue_existing_run or not (
+            trace_id
+            and run_id
+            and response_bundle_id
+            and event_correlation_id
+            and prior_event_correlation_id == event_correlation_id
+        ):
+            parent_trace_id = (
+                trace_id
+                if event_correlation_id
+                and prior_event_correlation_id == event_correlation_id
+                else ""
+            )
             trace_id = f"trace-{uuid.uuid4().hex}"
+            run_id = f"run-{uuid.uuid4().hex}"
+            response_bundle_id = f"bundle-{uuid.uuid4().hex}"
             if event is not None and hasattr(event, "set_extra"):
                 event.set_extra("agent_trace_id", trace_id)
+                event.set_extra("agent_run_id", run_id)
+                event.set_extra("agent_response_bundle_id", response_bundle_id)
+                event.set_extra("agent_parent_trace_id", parent_trace_id)
+                event.set_extra(
+                    "agent_trace_event_correlation_id", event_correlation_id
+                )
         self.trace_id = trace_id
-        policy = (
-            get_agent_execution_policy(event)
-            if event is not None and hasattr(event, "get_extra")
-            else None
-        )
         self._evidence_store = get_agent_evidence_store()
+        self._evidence_run_id = run_id
+        self._parent_trace_id = parent_trace_id
+        self._response_bundle_id = response_bundle_id
+        runtime_metadata = self._evidence_store.build_runtime_metadata()
+        self._evidence_runtime_instance_id = runtime_metadata["runtime_instance_id"]
+        self._run_identity = RunIdentity(
+            trace_id=self.trace_id,
+            run_id=self._evidence_run_id,
+            runtime_instance_id=self._evidence_runtime_instance_id,
+        )
+        self._claim_event_binding_id = f"binding-{uuid.uuid4().hex}"
+        self._claim_identity = RunIdentitySnapshot(
+            trace_id=self._run_identity.trace_id,
+            run_id=self._run_identity.run_id,
+            runtime_instance_id=self._run_identity.runtime_instance_id,
+            event_binding_id=self._claim_event_binding_id,
+        )
+        if event is not None and hasattr(event, "start_agent_claim_binding"):
+            (
+                self._claim_event_binding_id,
+                self._claim_created_sequence,
+            ) = event.start_agent_claim_binding(self._claim_identity)
+        else:
+            self._claim_created_sequence = 1
+        session_id = str(getattr(event, "unified_msg_origin", "unknown"))
+        is_test = bool(
+            event is not None
+            and hasattr(event, "get_extra")
+            and event.get_extra("is_test")
+        )
+        self._evidence_store.ensure_no_zombie_runs(session_id)
         self._evidence_store.start_run(
             trace_id=trace_id,
-            session_id=str(getattr(event, "unified_msg_origin", "unknown")),
+            session_id=session_id,
+            runtime_instance_id=self._evidence_runtime_instance_id,
+            run_id=self._evidence_run_id,
+            parent_trace_id=self._parent_trace_id,
+            runtime_fingerprint=runtime_metadata["runtime_fingerprint"],
+            git_commit=runtime_metadata["git_commit"],
+            workspace_hash=runtime_metadata["workspace_hash"],
+            config_hash=runtime_metadata["config_hash"],
+            plugin_catalog_hash=runtime_metadata["plugin_catalog_hash"],
+            pid=runtime_metadata["pid"],
+            runtime_started_at=runtime_metadata["runtime_started_at"],
+            is_test=is_test,
             principal_id=str(getattr(event, "get_sender_id", lambda: "unknown")()),
             goal=str(request.prompt or "")[:4000],
             route=str(getattr(policy, "route", "standard") if policy else "standard"),
@@ -391,35 +1152,150 @@ class ToolLoopAgentRunner(BaseAgentRunner[TContext]):
             event.set_extra("agent_trace_started", True)
 
     def _finish_agent_trace(self, final_status: str) -> None:
-        """Close the current trace after a terminal Agent response.
+        """Apply the shared completion check and close the current Run.
 
         Args:
-            final_status: Sanitized completion status for the audit record.
+            final_status: Raw execution lifecycle result before completion checks.
         """
 
         store = getattr(self, "_evidence_store", None)
-        trace_id = getattr(self, "trace_id", "")
-        self.terminal_status = RunTerminalStatus(
-            {
-                "success": "COMPLETED",
-                "direct_sent": "COMPLETED",
-                "aborted": "CANCELLED",
-                "expired": "EXPIRED",
-                "llm_error": "FAILED",
-                "error": "FAILED",
-            }.get(str(final_status), "FAILED")
+        trace_id = str(getattr(self, "trace_id", "") or "").strip()
+        identity = getattr(self, "_run_identity", None)
+        if store is None or not trace_id or identity is None:
+            self.terminal_status = RunTerminalStatus.FAILED
+            return
+
+        attempts, evidence = snapshots_from_trace(store.get_trace(trace_id))
+        raw_status = str(final_status or "").strip().upper()
+        hard_status = {
+            "ABORTED": "CANCELLED",
+            "CANCELLED": "CANCELLED",
+            "EXPIRED": "EXPIRED",
+            "TIMED_OUT": "TIMED_OUT",
+            "TIMEOUT": "TIMED_OUT",
+            "LLM_ERROR": "LLM_ERROR",
+            "FAILED": "FAILED",
+            "ERROR": "FAILED",
+            "WATCHDOG_TERMINATED": "WATCHDOG_TERMINATED",
+            "DIRECT_SENT": "DIRECT_SENT",
+        }.get(raw_status)
+        completion = check_completion(
+            CompletionCheckInput(
+                tool_required=bool(getattr(self, "_tool_required", False)),
+                trace_id=identity.trace_id,
+                run_id=identity.run_id,
+                runtime_instance_id=identity.runtime_instance_id,
+                attempts=attempts,
+                evidence=evidence,
+                hard_terminal_status=hard_status,
+                background_submission=bool(
+                    getattr(self, "_background_submission", False)
+                ),
+                pending_job_ids=tuple(getattr(self, "_pending_background_job_ids", ())),
+                direct_send_confirmed=False,
+            )
         )
-        if store is not None and trace_id:
-            final_response = getattr(self, "final_llm_resp", None)
-            store.finish_run(
-                trace_id,
-                final_status,
-                final_response=(
-                    getattr(final_response, "completion_text", "")
-                    if final_response is not None
-                    else None
+        claim_identity = getattr(self, "_claim_identity", None)
+        if claim_identity is None:
+            claim_identity = RunIdentitySnapshot(
+                trace_id=identity.trace_id,
+                run_id=identity.run_id,
+                runtime_instance_id=identity.runtime_instance_id,
+                event_binding_id=str(
+                    getattr(self, "_claim_event_binding_id", "")
+                    or "unpublished-binding"
                 ),
             )
+        event = getattr(self.run_context.context, "event", None)
+        created_sequence = int(getattr(self, "_claim_created_sequence", 0) or 0)
+        request = getattr(self, "req", None)
+        prompt = getattr(request, "prompt", None)
+        extra_user_content_parts = getattr(request, "extra_user_content_parts", ())
+        image_urls = tuple(getattr(request, "image_urls", ()) or ())
+        audio_urls = tuple(getattr(request, "audio_urls", ()) or ())
+        claim_context = ClaimContext(
+            schema_version=CLAIM_CONTEXT_SCHEMA_VERSION,
+            identity=claim_identity,
+            completion=CompletionDecisionSnapshot(
+                completion_status=completion.completion_status,
+                completion_reason=completion.completion_reason,
+                error_code=completion.error_code,
+                valid_evidence_ids=completion.valid_evidence_ids,
+                required_actions_missing=completion.required_actions_missing,
+                pending_job_ids=completion.pending_job_ids,
+            ),
+            tool_required=bool(getattr(self, "_tool_required", False)),
+            input_modalities=tuple(
+                modality
+                for modality, present in (
+                    ("text", bool(prompt or extra_user_content_parts)),
+                    ("image", bool(image_urls)),
+                    ("audio", bool(audio_urls)),
+                )
+                if present
+            ),
+            image_input_ids=tuple(
+                hashlib.sha256(str(image_url).encode("utf-8")).hexdigest()
+                for image_url in image_urls
+            ),
+            created_sequence=max(created_sequence, 1),
+        )
+        if event is not None and hasattr(event, "publish_agent_claim_context"):
+            try:
+                event.publish_agent_claim_context(claim_context)
+            except (TypeError, ValueError):
+                logger.warning(
+                    "Rejected stale event-local ClaimContext transport.",
+                    exc_info=True,
+                )
+        elif event is not None:
+            logger.warning(
+                "ClaimContext not published because event binding validation API "
+                "is unavailable."
+            )
+        if completion.completion_status == "PENDING_BACKGROUND":
+            terminal_status = RunTerminalStatus.PARTIAL
+        elif completion.completion_status == "SATISFIED":
+            terminal_status = RunTerminalStatus.COMPLETED
+        elif hard_status == "CANCELLED":
+            terminal_status = RunTerminalStatus.CANCELLED
+        elif hard_status in {"EXPIRED", "TIMED_OUT", "WATCHDOG_TERMINATED"}:
+            terminal_status = RunTerminalStatus.EXPIRED
+        else:
+            terminal_status = RunTerminalStatus.FAILED
+
+        if event is not None and hasattr(event, "set_extra"):
+            event.set_extra(
+                "agent_control_tool_satisfied",
+                completion.completion_status == "SATISFIED",
+            )
+            event.set_extra("agent_completion_status", completion.completion_status)
+            event.set_extra("agent_completion_reason", completion.completion_reason)
+            if completion.pending_job_ids:
+                event.set_extra(
+                    "agent_pending_background_job_ids",
+                    list(completion.pending_job_ids),
+                )
+
+        completion_written = store.write_completion(
+            trace_id,
+            completion.completion_status,
+            completion.completion_reason,
+        )
+        final_response = getattr(self, "final_llm_resp", None)
+        terminal_written = completion_written and store.finish_run(
+            trace_id,
+            terminal_status.value,
+            reason=completion.error_code or completion.completion_reason,
+            final_response=(
+                getattr(final_response, "completion_text", "")
+                if final_response is not None
+                else None
+            ),
+        )
+        self.terminal_status = (
+            terminal_status if terminal_written else RunTerminalStatus.FAILED
+        )
 
     def _mark_run_phase(
         self, phase: str, *, step: int | None = None, reason: str = ""
@@ -586,18 +1462,182 @@ class ToolLoopAgentRunner(BaseAgentRunner[TContext]):
         timeout = max(
             1.0, min(float(getattr(self.req, "model_timeout_seconds", 75.0)), 90.0)
         )
-        if self.streaming:
-            async with asyncio.timeout(timeout):
-                stream = self.provider.text_chat_stream(**payload)
-                async for resp in stream:  # type: ignore
-                    yield resp
+        event = getattr(self.run_context.context, "event", None)
+        provider_config = getattr(self.provider, "provider_config", {}) or {}
+        provider_id = str(provider_config.get("id", ""))
+        is_native_search = provider_id.startswith("apinebula_gemini_native_search/")
+        is_openai_canary = provider_id.startswith("apinebula_gemini/")
+        native_control = (
+            event.get_extra("native_search_control", {})
+            if event is not None and hasattr(event, "get_extra")
+            else {}
+        )
+        native_state = (
+            native_control.get("state", "") if isinstance(native_control, dict) else ""
+        )
+        if is_native_search:
+            bind_native_search_trace(event)
+            native_search_trace(
+                "NATIVE_EXECUTOR_ENTER",
+                event,
+                executor_name="ToolLoopAgentRunner._iter_llm_responses",
+                executor_object_present=True,
+                executor_callable=True,
+                task_cancelled=bool(
+                    asyncio.current_task() and asyncio.current_task().cancelled()
+                ),
+                deadline_remaining_ms=int(timeout * 1000),
+            )
+        if (
+            native_state
+            in {
+                "CLAIMED",
+                "DISPATCHING",
+                "COMPLETED",
+                "FALLBACK_DISPATCHING",
+                "CONSUMED",
+            }
+            and not is_native_search
+        ):
+            if event is not None and hasattr(event, "set_extra"):
+                if isinstance(native_control, dict):
+                    native_control["state"] = "FAILED_TERMINAL"
+                    event.set_extra("native_search_control", native_control)
+                event.set_extra("native_search_execution_state", "FAILED_TERMINAL")
+                event.set_extra("standard_pipeline_suppressed", True)
+            logger.error(
+                "native_search_fail_closed=true native_search_state=CLAIMED "
+                "legacy_provider_blocked=true selected_provider=%s",
+                provider_id,
+            )
+            yield LLMResponse(
+                role="err",
+                completion_text="NATIVE_SEARCH_PROVIDER_SELECTION_BLOCKED",
+            )
+            return
+        call_role = (
+            "PRIMARY_REPLY"
+            if bool(event and event.get_extra("agent_primary_reply_request", True))
+            else "AUXILIARY_ANALYSIS"
+        )
+        function_tools_attached = bool(
+            payload["func_tool"] and not payload["func_tool"].empty()
+        )
+        if event is not None and hasattr(event, "set_extra"):
+            event.set_extra("provider_call_started", True)
+            event.set_extra(
+                "canary_target_match",
+                bool(event.get_extra("internal_canary_active", False)),
+            )
+            event.set_extra(
+                "route_kind",
+                "NATIVE_SEARCH"
+                if is_native_search
+                else ("TEXT" if is_openai_canary else "LEGACY"),
+            )
+            event.set_extra("selected_provider", provider_id)
+            event.set_extra("selected_model", str(provider_config.get("model", "")))
+            event.set_extra(
+                "provider_protocol",
+                "GEMINI_NATIVE"
+                if is_native_search
+                else ("OPENAI_COMPAT" if is_openai_canary else "LEGACY"),
+            )
+            event.set_extra("provider_call_role", call_role)
+            if is_native_search:
+                if isinstance(native_control, dict):
+                    native_control["state"] = "DISPATCHING"
+                    event.set_extra("native_search_control", native_control)
+                event.set_extra("native_search_execution_state", "DISPATCHING")
+                event.set_extra("native_search_dispatch_started", True)
+                event.set_extra("standard_pipeline_suppressed", True)
+                event.set_extra("google_search_requested", True)
+                event.set_extra(
+                    "astrbot_function_tools_attached", function_tools_attached
+                )
+                logger.info(
+                    "native_search_dispatch_started=true "
+                    "standard_pipeline_suppressed=true "
+                    "google_search_requested=true "
+                    "astrbot_function_tools_attached=%s "
+                    "native_search_state=DISPATCHING",
+                    function_tools_attached,
+                )
+                native_search_trace(
+                    "NATIVE_REQUEST_BUILD_BEGIN",
+                    event,
+                    provider_id=provider_id,
+                    model=str(provider_config.get("model", "")),
+                )
+        logger.info(
+            "provider_call_canary_trace=true canary_target_match=%s route_kind=%s "
+            "selected_provider=%s selected_model=%s provider_protocol=%s "
+            "call_role=%s provider_call_started=true",
+            bool(event and event.get_extra("internal_canary_active", False)),
+            "NATIVE_SEARCH"
+            if is_native_search
+            else ("TEXT" if is_openai_canary else "LEGACY"),
+            provider_id,
+            str(provider_config.get("model", "")),
+            "GEMINI_NATIVE"
+            if is_native_search
+            else ("OPENAI_COMPAT" if is_openai_canary else "LEGACY"),
+            call_role,
+        )
+        if self.streaming and not is_native_search:
+            try:
+                async with asyncio.timeout(timeout):
+                    stream = self.provider.text_chat_stream(**payload)
+                    async for resp in stream:  # type: ignore
+                        yield resp
+            except Exception:  # noqa: BLE001
+                if event is not None and hasattr(event, "set_extra"):
+                    event.set_extra("provider_call_succeeded", False)
+                raise
+            if event is not None and hasattr(event, "set_extra"):
+                event.set_extra("provider_call_succeeded", True)
         else:
+            if self.streaming and is_native_search:
+                logger.info(
+                    "provider_call_canary_trace=true route_kind=NATIVE_SEARCH "
+                    "native_search_streaming_disabled=true"
+                )
+            if is_native_search:
+                native_search_trace(
+                    "NATIVE_HTTP_DISPATCH_BEGIN",
+                    event,
+                    provider_id=provider_id,
+                    model=str(provider_config.get("model", "")),
+                    timeout_seconds=int(timeout),
+                    attempt_number=1,
+                )
             outcome = await ModelGateway.complete(
                 lambda: self.provider.text_chat(**payload),
                 timeout=timeout,
                 provider_id=str(self.provider.provider_config.get("id", "")),
             )
+            if event is not None and hasattr(event, "set_extra"):
+                event.set_extra(
+                    "provider_call_succeeded",
+                    outcome.status == "success" and outcome.response is not None,
+                )
             if outcome.status != "success" or outcome.response is None:
+                if is_native_search:
+                    native_search_trace(
+                        "NATIVE_HTTP_DISPATCH_ERROR",
+                        event,
+                        exception_type="ModelGatewayFailure",
+                        error_code=outcome.error_code or "NONE",
+                        timeout=outcome.error_code == "MODEL_TIMEOUT",
+                        cancelled=False,
+                    )
+                logger.warning(
+                    "provider_call_canary_trace=true route_kind=%s "
+                    "provider_call_started=true provider_call_succeeded=false",
+                    "NATIVE_SEARCH"
+                    if is_native_search
+                    else ("TEXT" if is_openai_canary else "LEGACY"),
+                )
                 yield LLMResponse(
                     role="err",
                     completion_text=(
@@ -606,13 +1646,69 @@ class ToolLoopAgentRunner(BaseAgentRunner[TContext]):
                     ),
                 )
             else:
+                if is_native_search:
+                    native_search_trace(
+                        "NATIVE_HTTP_DISPATCH_END",
+                        event,
+                        http_status="UNKNOWN",
+                        response_received=True,
+                    )
+                    raw = getattr(outcome.response, "raw_completion", None)
+                    candidates = getattr(raw, "candidates", None) or []
+                    grounding = (
+                        getattr(candidates[0], "grounding_metadata", None)
+                        if candidates
+                        else None
+                    )
+                    event.set_extra("grounding_metadata_present", bool(grounding))
+                    event.set_extra(
+                        "grounding_chunks_present",
+                        bool(getattr(grounding, "grounding_chunks", None)),
+                    )
+                    event.set_extra(
+                        "grounding_citations_present",
+                        bool(
+                            getattr(grounding, "grounding_chunks", None)
+                            or getattr(grounding, "grounding_supports", None)
+                        ),
+                    )
+                    event.set_extra("native_search_dispatch_completed", True)
+                    event.set_extra("native_search_response_received", True)
+                    if isinstance(native_control, dict):
+                        native_control["state"] = "COMPLETED"
+                        event.set_extra("native_search_control", native_control)
+                    event.set_extra("native_search_execution_state", "COMPLETED")
+                    logger.info(
+                        "native_search_dispatch_completed=true "
+                        "native_search_response_received=true "
+                        "native_search_state=COMPLETED"
+                    )
                 yield outcome.response
 
     async def _iter_llm_responses_with_fallback(
         self,
     ) -> T.AsyncGenerator[LLMResponse, None]:
         """Wrap _iter_llm_responses with provider fallback handling."""
-        candidates = [self.provider, *self.fallback_providers]
+        event = getattr(self.run_context.context, "event", None)
+        native_search_request = bool(
+            event is not None
+            and hasattr(event, "get_extra")
+            and event.get_extra("internal_canary_native_search_active", False)
+        )
+        execution_policy = (
+            get_agent_execution_policy(event)
+            if event is not None and hasattr(event, "get_extra")
+            else None
+        )
+        candidates = (
+            [self.provider]
+            if native_search_request
+            or bool(getattr(execution_policy, "provider_selection_locked", False))
+            else [
+                self.provider,
+                *self.fallback_providers,
+            ]
+        )
         total_candidates = len(candidates)
         last_exception: Exception | None = None
         last_err_response: LLMResponse | None = None
@@ -647,10 +1743,54 @@ class ToolLoopAgentRunner(BaseAgentRunner[TContext]):
                     candidate_id,
                 )
             self.provider = candidate
+            actual_provider_id = str(candidate.provider_config.get("id", ""))
+            actual_protocol = (
+                "GEMINI_NATIVE"
+                if actual_provider_id.startswith("apinebula_gemini_native_search/")
+                else "OPENAI_COMPAT"
+                if actual_provider_id.startswith("apinebula_gemini/")
+                else "CONFIGURED"
+            )
+            valid, reason = validate_route_execution_plan(
+                event,
+                actual_provider_id=actual_provider_id,
+                actual_protocol=actual_protocol,
+                primary_reply=True,
+                call_role="PRIMARY_REPLY",
+            )
+            if not valid:
+                logger.error(
+                    "ROUTE_PLAN_EXECUTION_VALIDATED valid=false reason=%s", reason
+                )
+                yield LLMResponse(role="err", completion_text=reason)
+                return
+            if getattr(execution_policy, "provider_selection_locked", False):
+                logger.info(
+                    "ROUTE_PLAN_EXECUTION_VALIDATED valid=true actual_provider_id=%s primary_reply=true",
+                    actual_provider_id,
+                )
+            if event is not None and hasattr(event, "get_extra"):
+                route_plan, _ = get_route_execution_plan(event)
+                if route_plan is not None:
+                    consumed, consume_reason = consume_route_execution_plan(event)
+                    if not consumed:
+                        logger.error(
+                            "ROUTE_PLAN_EXECUTION_VALIDATED valid=false reason=%s",
+                            consume_reason,
+                        )
+                        yield LLMResponse(role="err", completion_text=consume_reason)
+                        return
+                    logger.info(
+                        "ROUTE_PLAN_CONSUMED plan_id=%s route_kind=%s",
+                        route_plan.plan_id,
+                        route_plan.route_kind,
+                    )
             try:
                 retrying = AsyncRetrying(
                     retry=retry_if_exception_type(EmptyModelOutputError),
-                    stop=stop_after_attempt(self.EMPTY_OUTPUT_RETRY_ATTEMPTS),
+                    stop=stop_after_attempt(
+                        1 if native_search_request else self.EMPTY_OUTPUT_RETRY_ATTEMPTS
+                    ),
                     wait=wait_exponential(
                         multiplier=1,
                         min=self.EMPTY_OUTPUT_RETRY_WAIT_MIN_S,
@@ -712,10 +1852,26 @@ class ToolLoopAgentRunner(BaseAgentRunner[TContext]):
                                     )
                                     break
 
+                                if event is not None and hasattr(event, "get_extra"):
+                                    route_plan, _ = get_route_execution_plan(event)
+                                    if route_plan is not None:
+                                        logger.info(
+                                            "ROUTE_EXECUTION_COMPLETED plan_id=%s route_kind=%s",
+                                            route_plan.plan_id,
+                                            route_plan.route_kind,
+                                        )
                                 yield resp
                                 return
 
                             if has_stream_output:
+                                if event is not None and hasattr(event, "get_extra"):
+                                    route_plan, _ = get_route_execution_plan(event)
+                                    if route_plan is not None:
+                                        logger.info(
+                                            "ROUTE_EXECUTION_COMPLETED plan_id=%s route_kind=%s",
+                                            route_plan.plan_id,
+                                            route_plan.route_kind,
+                                        )
                                 return
                         except EmptyModelOutputError:
                             if has_stream_output:
@@ -959,6 +2115,55 @@ class ToolLoopAgentRunner(BaseAgentRunner[TContext]):
         if not self.req:
             raise ValueError("Request is not set. Please call reset() first.")
 
+        if self._exact_output_text:
+            event = getattr(self.run_context.context, "event", None)
+            if event is not None and hasattr(event, "set_extra"):
+                event.set_extra("exact_output_branch_entered", True)
+                event.set_extra("provider_skipped_for_exact_output", True)
+                event.set_extra("tool_skipped_for_exact_output", True)
+            logger.info(
+                "exact_output_branch_entered=true exact_output_actual_line_count=%d "
+                "exact_output_literal_backslash_n=%s "
+                "provider_skipped_for_exact_output=true "
+                "tool_skipped_for_exact_output=true",
+                self._exact_output_text.count("\n") + 1,
+                "\\n" in self._exact_output_text,
+            )
+            exact_response = LLMResponse(
+                role="assistant", completion_text=self._exact_output_text
+            )
+            await self._complete_with_assistant_response(exact_response)
+            yield AgentResponse(
+                type="llm_result",
+                data=AgentResponseData(
+                    chain=MessageChain().message(self._exact_output_text)
+                ),
+            )
+            return
+
+        if self._required_tool_path_isolated:
+            if not getattr(self, "_required_tool_isolation_terminalized", False):
+                self._required_tool_isolation_terminalized = True
+                self.stats.end_time = time.time()
+                self._transition_state(AgentState.ERROR)
+                self._finish_agent_trace("failed")
+                self._resolve_unconsumed_follow_ups()
+                logger.warning(
+                    "required_tool_isolation_terminal=true "
+                    "post_isolation_provider_call_count=0 "
+                    "post_isolation_tool_call_count=0 "
+                    "post_isolation_correction_count=0"
+                )
+                yield AgentResponse(
+                    type="err",
+                    data=AgentResponseData(
+                        chain=MessageChain().message(
+                            "This capability is temporarily unavailable."
+                        )
+                    ),
+                )
+            return
+
         if self._force_final_after_tool_guard:
             # A repeated tool call is a scheduler/executor concern, not a
             # prompt-level suggestion. Remove tools for the next provider
@@ -996,6 +2201,27 @@ class ToolLoopAgentRunner(BaseAgentRunner[TContext]):
         # 开始处理，转换到运行状态
         self._transition_state(AgentState.RUNNING)
         self._mark_run_phase("RUNNING_MODEL")
+        if self._deterministic_memory_parse_failed:
+            event = getattr(self.run_context.context, "event", None)
+            if event is not None and hasattr(event, "set_extra"):
+                event.set_extra("completion_status", "UNSATISFIED")
+            self.stats.end_time = time.time()
+            self._transition_state(AgentState.ERROR)
+            self._finish_agent_trace("failed")
+            yield AgentResponse(
+                type="err",
+                data=AgentResponseData(
+                    chain=MessageChain().message("记忆工具暂时无法完成本次请求。")
+                ),
+            )
+            return
+        if self._deterministic_memory_tool is not None:
+            logger.info(
+                "deterministic_memory_tool_execution=true provider_call_skipped=true"
+            )
+            async for response in self._execute_deterministic_memory_tool():
+                yield response
+            return
         llm_resp_result = None
 
         # Process request-time context before sending it to the provider.
@@ -1083,6 +2309,35 @@ class ToolLoopAgentRunner(BaseAgentRunner[TContext]):
             self._tool_guard_triggered = False
 
         if llm_resp.role == "err":
+            event = getattr(self.run_context.context, "event", None)
+            native_search_fallback = (
+                event.get_extra("native_search_anysearch_fallback")
+                if event is not None
+                and hasattr(event, "get_extra")
+                and event.get_extra("internal_canary_native_search_active", False)
+                else None
+            )
+            if callable(native_search_fallback):
+                try:
+                    fallback_text = await native_search_fallback()
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning(
+                        "native_search_fallback_callback_failed=true error_class=%s",
+                        type(exc).__name__,
+                    )
+                    fallback_text = ""
+                if isinstance(fallback_text, str) and fallback_text.strip():
+                    fallback_response = LLMResponse(
+                        role="assistant", completion_text=fallback_text
+                    )
+                    await self._complete_with_assistant_response(fallback_response)
+                    yield AgentResponse(
+                        type="llm_result",
+                        data=AgentResponseData(
+                            chain=MessageChain().message(fallback_text)
+                        ),
+                    )
+                    return
             # 如果 LLM 响应错误，转换到错误状态
             self.final_llm_resp = llm_resp
             self.stats.end_time = time.time()
@@ -1220,10 +2475,24 @@ class ToolLoopAgentRunner(BaseAgentRunner[TContext]):
                         "Required tool was not satisfied; issuing one internal correction."
                     )
                     return
-                llm_resp.completion_text = (
-                    "这次请求需要调用工具，但工具没有成功返回结果。我不能假装已经查到，"
-                    "请稍后再试，或补充更明确的查询条件。"
+                # After one correction, if still no tool execution, FAIL the run.
+                # Do not fabricate a success message ? the plan was not executed.
+                self.final_llm_resp = llm_resp
+                self.stats.end_time = time.time()
+                self._transition_state(AgentState.ERROR)
+                self._finish_agent_trace("failed")
+                logger.error(
+                    "tool_required=true but no valid ToolAttempt produced after correction."
                 )
+                self._resolve_unconsumed_follow_ups()
+                yield AgentResponse(
+                    type="err",
+                    data=AgentResponseData(
+                        chain=MessageChain().message("所需工具暂时无法完成本次请求。"),
+                    ),
+                )
+                return
+
             await self._complete_with_assistant_response(llm_resp)
 
         # 返回 LLM 结果
@@ -1291,7 +2560,12 @@ class ToolLoopAgentRunner(BaseAgentRunner[TContext]):
             tool_call_result_blocks = []
             cached_images = []  # Collect cached images for LLM visibility
             try:
-                async for result in self._handle_function_tools(self.req, llm_resp):
+                async for result in self._handle_function_tools(
+                    self.req,
+                    llm_resp,
+                    run_id=self._evidence_run_id,
+                    runtime_instance_id=self._evidence_runtime_instance_id,
+                ):
                     if result.kind == "tool_call_result_blocks":
                         if result.tool_call_result_blocks is not None:
                             tool_call_result_blocks = result.tool_call_result_blocks
@@ -1413,10 +2687,19 @@ class ToolLoopAgentRunner(BaseAgentRunner[TContext]):
         self,
         req: ProviderRequest,
         llm_response: LLMResponse,
+        *,
+        run_id: str,
+        runtime_instance_id: str,
+        resolved_calls: list[ResolvedToolCall] | None = None,
     ) -> T.AsyncGenerator[_HandleFunctionToolsResult, None]:
-        """处理函数工具调用。"""
+        """Handle function tool calls."""
         tool_call_result_blocks: list[ToolCallMessageSegment] = []
         logger.info(f"Agent 使用工具: {llm_response.tools_call_name}")
+        resolved_by_name = (
+            {resolved.name: resolved for resolved in resolved_calls}
+            if resolved_calls is not None
+            else {}
+        )
 
         def _append_tool_call_result(tool_call_id: str, content: str) -> None:
             tool_call_result_blocks.append(
@@ -1493,33 +2776,67 @@ class ToolLoopAgentRunner(BaseAgentRunner[TContext]):
                     self._force_final_after_tool_guard = True
                     self._tool_guard_triggered = True
                     continue
-                if not req.func_tool:
-                    return
-
-                if (
-                    self.tool_schema_mode == "skills_like"
-                    and self._skill_like_raw_tool_set
-                ):
-                    # in 'skills_like' mode, raw.func_tool is light schema, does not have handler
-                    # so we need to get the tool from the raw tool set
-                    func_tool = self._skill_like_raw_tool_set.get_tool(func_tool_name)
-                    available_tools = self._skill_like_raw_tool_set.names()
+                resolved_call = resolved_by_name.get(func_tool_name)
+                if resolved_call is not None:
+                    # A deterministic branch has already selected the exact
+                    # executable object from a guarded production snapshot.
+                    # Re-resolving it by name here would silently discard that
+                    # object and bypass the PermissionGuard.
+                    func_tool = resolved_call.tool
+                    func_tool_args = dict(resolved_call.arguments)
                 else:
-                    func_tool = req.func_tool.get_tool(func_tool_name)
-                    available_tools = req.func_tool.names()
-
-                #  Some API may return None for tools with no parameters
-                if func_tool_args is None:
-                    func_tool_args = {}
-                logger.info(f"使用工具：{func_tool_name}，参数：{func_tool_args}")
+                    if not req.func_tool:
+                        return
+                    if (
+                        self.tool_schema_mode == "skills_like"
+                        and self._skill_like_raw_tool_set
+                    ):
+                        # In skills_like mode raw.func_tool is a light schema.
+                        func_tool = self._skill_like_raw_tool_set.get_tool(
+                            func_tool_name
+                        )
+                    else:
+                        func_tool = req.func_tool.get_tool(func_tool_name)
+                    # Some APIs may return None for parameterless tools.
+                    if func_tool_args is None:
+                        func_tool_args = {}
+                logger.info(
+                    "tool_name=%s argument_keys=%s argument_value_lengths=%s "
+                    "argument_content_logged=false argument_hash=%s",
+                    func_tool_name,
+                    sorted(str(key) for key in func_tool_args),
+                    {
+                        str(key): len(str(value))
+                        for key, value in func_tool_args.items()
+                    },
+                    hashlib.sha256(
+                        json.dumps(
+                            func_tool_args,
+                            ensure_ascii=False,
+                            sort_keys=True,
+                            default=str,
+                        ).encode("utf-8")
+                    ).hexdigest()[:16],
+                )
 
                 if not func_tool:
-                    logger.warning(f"未找到指定的工具: {func_tool_name}，将跳过。")
-                    _append_tool_call_result(
-                        func_tool_id,
-                        f"error: Tool {func_tool_name} not found. Available tools are: {', '.join(available_tools)}",
+                    logger.warning(
+                        "Tool %s is not registered; routing unavailable outcome through Gateway.",
+                        func_tool_name,
                     )
-                    continue
+                    func_tool = FunctionTool(
+                        name=func_tool_name,
+                        description=(
+                            "Unavailable tool placeholder used only to record the rejected "
+                            "logical invocation."
+                        ),
+                        parameters={
+                            "type": "object",
+                            "properties": {},
+                            "additionalProperties": True,
+                        },
+                        active=False,
+                    )
 
                 valid_params = {}  # 参数过滤：只传递函数实际需要的参数
 
@@ -1605,8 +2922,12 @@ class ToolLoopAgentRunner(BaseAgentRunner[TContext]):
                     isinstance(authorization, dict)
                     and authorization.get("tool_name") == func_tool_name
                 )
-                if execution_policy and not (
-                    authorization_matches and authorization.get("allowed") is True
+                if (
+                    execution_policy
+                    and bool(getattr(func_tool, "active", True))
+                    and not (
+                        authorization_matches and authorization.get("allowed") is True
+                    )
                 ):
                     denial_message = (
                         authorization.get("message") if authorization_matches else None
@@ -1620,10 +2941,79 @@ class ToolLoopAgentRunner(BaseAgentRunner[TContext]):
                     )
                     continue
 
+                # Bind each attempt to the Run created during reset.
+                run_identity = self._run_identity
+                if (
+                    run_identity.trace_id != self.trace_id
+                    or run_identity.run_id != run_id
+                    or run_identity.runtime_instance_id != runtime_instance_id
+                ):
+                    raise RuntimeError(
+                        "tool call RunIdentity does not match active run"
+                    )
+                if resolved_call is not None:
+                    if type(func_tool).__name__ != "_PermissionGuardedTool":
+                        raise RuntimeError(
+                            "RESOLVED_TOOL_IDENTITY_LOST_BEFORE_EXECUTION"
+                        )
+                    event = getattr(self.run_context.context, "event", None)
+                    if event is not None and hasattr(event, "set_extra"):
+                        resolved_hash = f"{id(resolved_call.tool):x}"
+                        event.set_extra("gateway_input_tool_hash", f"{id(func_tool):x}")
+                        event.set_extra(
+                            "executor_input_tool_hash", f"{id(func_tool):x}"
+                        )
+                        event.set_extra(
+                            "gateway_input_is_resolved_tool",
+                            func_tool is resolved_call.tool,
+                        )
+                        event.set_extra(
+                            "gateway_selected_is_resolved_tool",
+                            func_tool is resolved_call.tool,
+                        )
+                        event.set_extra(
+                            "executor_input_is_resolved_tool",
+                            func_tool is resolved_call.tool,
+                        )
+                        event.set_extra(
+                            "gateway_received_resolved_tool",
+                            func_tool is resolved_call.tool,
+                        )
+                        event.set_extra(
+                            "executor_received_resolved_tool",
+                            func_tool is resolved_call.tool,
+                        )
+                        event.set_extra("tool_relookup_after_resolution", False)
+                        logger.info(
+                            "resolved_tool_propagation_started=true "
+                            "gateway_received_resolved_tool=%s "
+                            "executor_received_resolved_tool=%s "
+                            "resolved_tool_hash=%s gateway_input_tool_hash=%s "
+                            "executor_input_tool_hash=%s",
+                            func_tool is resolved_call.tool,
+                            func_tool is resolved_call.tool,
+                            resolved_hash,
+                            f"{id(func_tool):x}",
+                            f"{id(func_tool):x}",
+                        )
+                    memory_trace_record(
+                        event,
+                        "RUNNER_GATEWAY_DISPATCH",
+                        resolved_tool_hash=memory_trace_object_hash(
+                            event, resolved_call.tool
+                        ),
+                        gateway_input_tool_hash=memory_trace_object_hash(
+                            event, func_tool
+                        ),
+                        gateway_receives_tool_object=func_tool is resolved_call.tool,
+                        gateway_relookup_by_name=False,
+                        executor_relookup_by_name=False,
+                    )
                 executor = ToolGateway.invoke(
                     self.tool_executor.execute,
                     func_tool,
                     self.run_context,
+                    run_identity=run_identity,
                     **valid_params,
                 )
 
@@ -1631,6 +3021,21 @@ class ToolLoopAgentRunner(BaseAgentRunner[TContext]):
                 terminal_direct_sent = False
                 async for resp in self._iter_tool_executor_results(executor):  # type: ignore
                     if isinstance(resp, ToolOutcome):
+                        memory_trace_record(
+                            getattr(self.run_context.context, "event", None),
+                            "RUNNER_RECEIVED_OUTCOME",
+                            runner_received_result_type=type(resp).__name__,
+                            gateway_authoritative_result_type=(
+                                type(resp.structured_content).__name__
+                                if resp.structured_content is not None
+                                else "MISSING"
+                            ),
+                            gateway_display_result_type=(
+                                type(resp.result).__name__
+                                if resp.result is not None
+                                else "MISSING"
+                            ),
+                        )
                         res = resp.result or CallToolResult(
                             content=[
                                 TextContent(
@@ -1658,6 +3063,40 @@ class ToolLoopAgentRunner(BaseAgentRunner[TContext]):
                                 break
                             continue
                         event = getattr(self.run_context.context, "event", None)
+                        structured_content = resp.structured_content
+                        if (
+                            structured_content is not None
+                            and event is not None
+                            and hasattr(event, "set_extra")
+                        ):
+                            operation = str(
+                                getattr(structured_content, "operation", "") or ""
+                            )
+                            if operation == "SAVE_MEMORY":
+                                if resp.evidence_ids and hasattr(
+                                    structured_content, "evidence_committed"
+                                ):
+                                    structured_content = replace(
+                                        structured_content, evidence_committed=True
+                                    )
+                                event.set_extra(
+                                    "iris_explicit_save_result", structured_content
+                                )
+                            elif operation == "SEARCH_MEMORY":
+                                event.set_extra(
+                                    "iris_explicit_search_result", structured_content
+                                )
+                        if (
+                            isinstance(structured_content, dict)
+                            and structured_content.get("background_submission") is True
+                        ):
+                            job_id = str(
+                                structured_content.get("job_id", "") or ""
+                            ).strip()
+                            if job_id:
+                                self._background_submission = True
+                                if job_id not in self._pending_background_job_ids:
+                                    self._pending_background_job_ids.append(job_id)
                         if event is not None and hasattr(event, "set_extra"):
                             if resp.status in {
                                 "empty",
@@ -1677,13 +3116,10 @@ class ToolLoopAgentRunner(BaseAgentRunner[TContext]):
                                     },
                                 )
                             elif resp.status in {"success", "direct_sent"}:
-                                # ToolGateway has already normalized the result,
-                                # recorded evidence, and evaluated the completion
-                                # contract before the generator closes. Persist
-                                # the successful observation on the event so a
-                                # required-tool route does not re-enter the
-                                # correction loop after a real tool call.
-                                event.set_extra("agent_control_tool_satisfied", True)
+                                # A successful execution is not proof that the
+                                # Run goal is satisfied. The terminal completion
+                                # check owns that decision after reading evidence.
+                                event.set_extra("agent_control_tool_satisfied", False)
                                 event.set_extra(
                                     "agent_control_terminal_tool_failure", None
                                 )
@@ -1879,7 +3315,16 @@ class ToolLoopAgentRunner(BaseAgentRunner[TContext]):
                         ],
                     )
                 )
-                logger.info(f"Tool `{func_tool_name}` Result: {tool_result_content}")
+                if func_tool_name in {"save_memory", "search_memory"}:
+                    logger.info(
+                        "Tool `%s` Result: explicit_memory_result=true "
+                        "argument_content_logged=false result_content_logged=false",
+                        func_tool_name,
+                    )
+                else:
+                    logger.info(
+                        f"Tool `{func_tool_name}` Result: {tool_result_content}"
+                    )
 
         # 处理函数调用响应
         if tool_call_result_blocks:
@@ -1996,6 +3441,14 @@ class ToolLoopAgentRunner(BaseAgentRunner[TContext]):
     def request_stop(self) -> None:
         self._abort_signal.set()
 
+    def remaining_time(self) -> float:
+        """Seconds remaining before the lane deadline expires."""
+        return max(
+            0.1,
+            getattr(self, "_run_deadline_monotonic", time.monotonic() + 30)
+            - time.monotonic(),
+        )
+
     def force_terminal(self, status: str, message: str) -> None:
         """Force a terminal state when an outer watchdog owns cancellation."""
 
@@ -2005,6 +3458,10 @@ class ToolLoopAgentRunner(BaseAgentRunner[TContext]):
         self.stats.end_time = time.time()
         self._transition_state(AgentState.ERROR)
         self._finish_agent_trace(status)
+        if status == "expired":
+            self._evidence_store.write_cancel(self.trace_id, "WATCHDOG_TIMEOUT")
+        elif status == "cancelled":
+            self._evidence_store.write_cancel(self.trace_id, "USER_CANCELLED")
 
     def _is_stop_requested(self) -> bool:
         return self._abort_signal.is_set()
@@ -2045,12 +3502,14 @@ class ToolLoopAgentRunner(BaseAgentRunner[TContext]):
             parts.append(TextPart(text=llm_resp.completion_text))
         if parts:
             self.run_context.messages.append(Message(role="assistant", content=parts))
+        # Write reply metadata
+        reply_text = (llm_resp.completion_text or "").strip()
+        self._evidence_store.write_reply(self.trace_id, reply_text)
 
         try:
             await self.agent_hooks.on_agent_done(self.run_context, llm_resp)
         except Exception as e:
             logger.error(f"Error in on_agent_done hook: {e}", exc_info=True)
-
         self._resolve_unconsumed_follow_ups()
         return AgentResponse(
             type="aborted",

@@ -10,6 +10,7 @@ from data.plugins.astrbot_plugin_semantic_router.control_plane import (
     AgentControlPlane,
 )
 from data.plugins.astrbot_plugin_semantic_router.main import (
+    TEST_MARKER_PREFIX_PATTERN,
     AgentJobControlTool,
     RouteDecision,
     SemanticRouterPlugin,
@@ -486,6 +487,612 @@ def test_daily_fortune_request_selects_terminal_local_tool() -> None:
     assert plane.select_tools(
         "\u4eca\u65e5\u8fd0\u52bf", ROUTE_STANDARD, ROLE_OWNER
     ) == ["get_daily_fortune"]
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "\u751f\u6210\u4e00\u5f20\u56fe\u7247",
+        "\u753b\u4e00\u5f20\u56fe",
+        "generate an image",
+    ],
+)
+def test_image_generation_request_selects_generation_tool_not_vision_tool(
+    text: str,
+) -> None:
+    """Route explicit image creation to its generator rather than vision."""
+    plane = AgentControlPlane.__new__(AgentControlPlane)
+    plane._tool_breakers = {}
+    plane._capability_metadata = {}
+    plane.custom_intent_routes = {}
+    plane.store = SimpleNamespace(
+        capabilities=lambda active_only=False: [
+            {
+                "name": "generate_image",
+                "status": "active",
+                "kind": "tool",
+                "risk": "R1",
+                "description": "Generate a new image.",
+            },
+            {
+                "name": "understand_current_images",
+                "status": "active",
+                "kind": "tool",
+                "risk": "R1",
+                "description": "Understand an attached image.",
+            },
+        ]
+    )
+
+    assert plane.select_tools(text, ROUTE_STANDARD, ROLE_OWNER) == ["generate_image"]
+
+
+def test_test_marker_prefix_is_excluded_from_routing_input() -> None:
+    """Remove harness labels without mutating the original event payload."""
+    assert (
+        TEST_MARKER_PREFIX_PATTERN.sub(
+            "", "[IMG-R1] [FAST-V4] \u53ea\u56de\u590d\uff1a\u6d4b\u8bd5"
+        )
+        == "\u53ea\u56de\u590d\uff1a\u6d4b\u8bd5"
+    )
+
+
+def test_pending_image_generation_tool_is_not_selected() -> None:
+    """A registered but non-active image tool must remain fail-closed."""
+    plane = AgentControlPlane.__new__(AgentControlPlane)
+    plane._tool_breakers = {}
+    plane._capability_metadata = {}
+    plane.custom_intent_routes = {}
+    plane.store = SimpleNamespace(
+        capabilities=lambda active_only=False: [
+            {
+                "name": "generate_image",
+                "status": "pending",
+                "kind": "tool",
+                "risk": "R1",
+                "description": "Generate a new image.",
+            },
+            {
+                "name": "understand_current_images",
+                "status": "active",
+                "kind": "tool",
+                "risk": "R1",
+                "description": "Understand an attached image.",
+            },
+        ]
+    )
+
+    assert (
+        plane.select_tools(
+            "\u751f\u6210\u4e00\u5f20\u96e8\u591c\u8857\u9053\u56fe\u7247",
+            ROUTE_STANDARD,
+            ROLE_OWNER,
+        )
+        == []
+    )
+
+
+def test_vision_intent_without_an_attachment_stays_on_fast_route() -> None:
+    """Never schedule image understanding when the current event has no image."""
+    plane = AgentControlPlane.__new__(AgentControlPlane)
+    plane.enforce = True
+    plane.fast_provider = "fast"
+    plane.standard_provider = "standard"
+    plane.audio_provider = ""
+    plane._provider_breakers = {}
+    plane._tool_breakers = {}
+    plane.store = SimpleNamespace(
+        get_mode=lambda principal_id, umo: "on",
+        capability=lambda name: {
+            "name": name,
+            "status": "active",
+            "kind": "tool",
+            "risk": "R1",
+        },
+        capabilities=lambda active_only=False: [
+            {
+                "name": "understand_current_images",
+                "status": "active",
+                "kind": "tool",
+                "risk": "R1",
+            }
+        ],
+    )
+    plane.select_tools = lambda text, route, role: ["understand_current_images"]
+    plane.resolve_principal = lambda event: SimpleNamespace(
+        principal_id="aiocqhttp:owner",
+        role=ROLE_OWNER,
+        restricted=False,
+    )
+    plane.context = SimpleNamespace()
+    event = SimpleNamespace(
+        unified_msg_origin="aiocqhttp:private:test",
+        message_obj=SimpleNamespace(message=[]),
+        get_extra=lambda key, default=None: (
+            {
+                "intent": "vision",
+                "should_use_vision": True,
+                "confidence": 0.9,
+            }
+            if key == "semantic_router_semantic_state"
+            else default
+        ),
+    )
+
+    plan = plane.build_route_plan(event, "\u5206\u6790\u8fd9\u5f20\u56fe\u7247")
+
+    assert plan is not None
+    assert plan.route == "fast"
+    assert plan.allowed_tools == []
+    assert plan.tool_required is False
+
+
+def test_vision_intent_with_an_attachment_selects_image_understanding() -> None:
+    """Allow image understanding only for a current image attachment."""
+    plane = AgentControlPlane.__new__(AgentControlPlane)
+    plane.enforce = True
+    plane.fast_provider = "fast"
+    plane.standard_provider = "standard"
+    plane.audio_provider = ""
+    plane._provider_breakers = {}
+    plane._tool_breakers = {}
+    plane.store = SimpleNamespace(
+        get_mode=lambda principal_id, umo: "on",
+        capability=lambda name: {
+            "name": name,
+            "status": "active",
+            "kind": "tool",
+            "risk": "R1",
+        },
+        capabilities=lambda active_only=False: [
+            {
+                "name": "understand_current_images",
+                "status": "active",
+                "kind": "tool",
+                "risk": "R1",
+            }
+        ],
+    )
+    plane.select_tools = lambda text, route, role: ["understand_current_images"]
+    plane.resolve_principal = lambda event: SimpleNamespace(
+        principal_id="aiocqhttp:owner",
+        role=ROLE_OWNER,
+        restricted=False,
+    )
+    plane.context = SimpleNamespace()
+    image = type("Image", (), {})()
+    event = SimpleNamespace(
+        unified_msg_origin="aiocqhttp:private:test",
+        message_obj=SimpleNamespace(message=[image]),
+        get_extra=lambda key, default=None: (
+            {
+                "intent": "vision",
+                "should_use_vision": True,
+                "confidence": 0.9,
+            }
+            if key == "semantic_router_semantic_state"
+            else default
+        ),
+    )
+
+    plan = plane.build_route_plan(event, "\u5206\u6790\u8fd9\u5f20\u56fe\u7247")
+
+    assert plan is not None
+    assert plan.selected_tool == "understand_current_images"
+    assert plan.tool_required is True
+
+
+def test_image_attachment_without_analysis_intent_does_not_select_vision() -> None:
+    """An attachment alone must not route a generation request to vision."""
+    plane = AgentControlPlane.__new__(AgentControlPlane)
+    plane.enforce = True
+    plane.fast_provider = "fast"
+    plane.standard_provider = "standard"
+    plane.audio_provider = ""
+    plane._provider_breakers = {}
+    plane._tool_breakers = {}
+    plane.store = SimpleNamespace(
+        get_mode=lambda principal_id, umo: "on",
+        capability=lambda name: {
+            "name": name,
+            "status": "active",
+            "kind": "tool",
+            "risk": "R1",
+        },
+        capabilities=lambda active_only=False: [
+            {
+                "name": "understand_current_images",
+                "status": "active",
+                "kind": "tool",
+                "risk": "R1",
+            }
+        ],
+    )
+    plane.select_tools = lambda text, route, role: ["understand_current_images"]
+    plane.resolve_principal = lambda event: SimpleNamespace(
+        principal_id="aiocqhttp:owner",
+        role=ROLE_OWNER,
+        restricted=False,
+    )
+    plane.context = SimpleNamespace()
+    image = type("Image", (), {})()
+    event = SimpleNamespace(
+        unified_msg_origin="aiocqhttp:private:test",
+        message_obj=SimpleNamespace(message=[image]),
+        get_extra=lambda key, default=None: (
+            {
+                "intent": "vision",
+                "should_use_vision": True,
+                "confidence": 0.9,
+            }
+            if key == "semantic_router_semantic_state"
+            else default
+        ),
+    )
+
+    plan = plane.build_route_plan(
+        event, "\u751f\u6210\u4e00\u5f20\u96e8\u591c\u8857\u9053\u56fe\u7247"
+    )
+
+    assert plan is not None
+    assert "understand_current_images" not in plan.allowed_tools
+
+
+def test_textual_image_followup_without_attachment_does_not_require_a_tool() -> None:
+    """Keep textual continuations out of the image generation and vision routes."""
+    plane = AgentControlPlane.__new__(AgentControlPlane)
+    plane.enforce = True
+    plane.fast_provider = "fast"
+    plane.standard_provider = "standard"
+    plane.audio_provider = ""
+    plane._provider_breakers = {}
+    plane._tool_breakers = {}
+    plane.store = SimpleNamespace(
+        get_mode=lambda principal_id, umo: "on",
+        capability=lambda name: None,
+        capabilities=lambda active_only=False: [],
+    )
+    plane.select_tools = lambda text, route, role: []
+    plane.resolve_principal = lambda event: SimpleNamespace(
+        principal_id="aiocqhttp:owner",
+        role=ROLE_OWNER,
+        restricted=False,
+    )
+    plane.context = SimpleNamespace()
+    event = SimpleNamespace(
+        unified_msg_origin="aiocqhttp:private:test",
+        message_obj=SimpleNamespace(message=[]),
+        get_extra=lambda key, default=None: default,
+    )
+
+    plan = plane.build_route_plan(
+        event,
+        "\u628a\u4e0a\u4e00\u6761\u8bf4\u660e\u6539\u6210\u661f\u843d\u6d77\u5cb8\uff0c\u4e0d\u8981\u91cd\u65b0\u751f\u6210",
+    )
+
+    assert plan is not None
+    assert plan.route == "fast"
+    assert plan.allowed_tools == []
+    assert plan.tool_required is False
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "\u7528\u4e24\u53e5\u8bdd\u8bf4\u660e\u5355\u5143\u6d4b\u8bd5\u548c\u65e5\u5fd7\u7684\u533a\u522b",
+        "\u89e3\u91ca\u4ec0\u4e48\u662f\u4f9d\u8d56\u6ce8\u5165",
+        "\u628a\u4e0a\u4e00\u6761\u538b\u7f29\u6210\u4e00\u53e5\u8bdd",
+        "\u6309\u4e09\u884c\u56fa\u5b9a\u683c\u5f0f\u56de\u7b54",
+    ],
+)
+def test_pure_text_intent_routes_fast_without_tools(text: str) -> None:
+    """Pure text requests must not inherit a stale tool requirement."""
+    plane = AgentControlPlane.__new__(AgentControlPlane)
+    plane.enforce = True
+    plane.fast_provider = "fast"
+    plane.standard_provider = "standard"
+    plane.audio_provider = ""
+    plane._provider_breakers = {}
+    plane._tool_breakers = {}
+    plane.store = SimpleNamespace(
+        get_mode=lambda principal_id, umo: "on",
+        capability=lambda name: None,
+        capabilities=lambda active_only=False: [],
+    )
+    plane.select_tools = lambda text, route, role: []
+    plane.resolve_principal = lambda event: SimpleNamespace(
+        principal_id="aiocqhttp:owner",
+        role=ROLE_OWNER,
+        restricted=False,
+    )
+    plane.context = SimpleNamespace()
+    extras = {}
+    event = SimpleNamespace(
+        unified_msg_origin="aiocqhttp:private:test",
+        message_obj=SimpleNamespace(message=[]),
+        get_extra=lambda key, default=None: (
+            {"intent": "context_followup", "required_evidence": ["memory"]}
+            if key == "semantic_router_semantic_state"
+            else default
+        ),
+        set_extra=lambda key, value: extras.__setitem__(key, value),
+    )
+
+    plan = plane.build_route_plan(event, text)
+
+    assert plan is not None
+    assert plan.route == "fast"
+    assert plan.allowed_tools == []
+    assert plan.tool_required is False
+    assert extras["semantic_router_pure_text_intent"] is True
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "\u67e5\u8be2\u5f53\u524dPython\u6700\u65b0\u7248\uff0c\u5fc5\u987b\u641c\u7d22",
+        "\u5206\u6790\u8fd9\u5f20\u56fe\u7247",
+    ],
+)
+def test_external_or_image_requests_are_not_pure_text(text: str) -> None:
+    """Pure text routing must not turn unavailable required capabilities into chat."""
+    plane = AgentControlPlane.__new__(AgentControlPlane)
+    plane.enforce = True
+    plane.fast_provider = "fast"
+    plane.standard_provider = "standard"
+    plane.audio_provider = ""
+    plane._provider_breakers = {}
+    plane._tool_breakers = {}
+    plane.store = SimpleNamespace(
+        get_mode=lambda principal_id, umo: "on",
+        capability=lambda name: None,
+        capabilities=lambda active_only=False: [],
+    )
+    plane.select_tools = lambda text, route, role: []
+    plane.resolve_principal = lambda event: SimpleNamespace(
+        principal_id="aiocqhttp:owner",
+        role=ROLE_OWNER,
+        restricted=False,
+    )
+    plane.context = SimpleNamespace()
+    extras = {}
+    event = SimpleNamespace(
+        unified_msg_origin="aiocqhttp:private:test",
+        message_obj=SimpleNamespace(message=[]),
+        get_extra=lambda key, default=None: default,
+        set_extra=lambda key, value: extras.__setitem__(key, value),
+    )
+
+    plan = plane.build_route_plan(event, text)
+
+    assert plan is not None
+    assert extras["semantic_router_pure_text_intent"] is False
+
+
+def test_diagnostics_requires_explicit_runtime_investigation() -> None:
+    """Ordinary explanations mentioning logs must not select diagnostics."""
+    plane = AgentControlPlane.__new__(AgentControlPlane)
+    plane._tool_breakers = {}
+    plane._capability_metadata = {}
+    plane.custom_intent_routes = {}
+    plane.store = SimpleNamespace(
+        capabilities=lambda active_only=False: [
+            {
+                "name": "agent_search_diagnostics",
+                "kind": "tool",
+                "status": "active",
+                "risk": "R0",
+                "description": "sanitized diagnostics",
+            }
+        ]
+    )
+
+    explanation_tools = plane.select_tools(
+        "\u7528\u4e24\u53e5\u8bdd\u8bf4\u660e\u5355\u5143\u6d4b\u8bd5\u548c\u8fd0\u884c\u65e5\u5fd7\u7684\u533a\u522b\u3002",
+        ROUTE_STANDARD,
+        ROLE_OWNER,
+    )
+    diagnostic_tools = plane.select_tools(
+        "\u68c0\u67e5\u5f53\u524d\u673a\u5668\u4eba\u7684\u8fd0\u884c\u65e5\u5fd7\u662f\u5426\u6709\u5f02\u5e38\u3002",
+        ROUTE_STANDARD,
+        ROLE_OWNER,
+    )
+
+    assert "agent_search_diagnostics" not in explanation_tools
+    assert diagnostic_tools == ["agent_search_diagnostics"]
+
+
+def test_pure_text_veto_removes_misselected_diagnostics() -> None:
+    """A stale diagnostic candidate cannot turn an explanation into a tool route."""
+    plane = AgentControlPlane.__new__(AgentControlPlane)
+    plane.enforce = True
+    plane.fast_provider = "fast"
+    plane.standard_provider = "standard"
+    plane.audio_provider = ""
+    plane._provider_breakers = {}
+    plane._tool_breakers = {}
+    plane.store = SimpleNamespace(
+        get_mode=lambda principal_id, umo: "on",
+        capability=lambda name: None,
+        capabilities=lambda active_only=False: [],
+    )
+    plane.select_tools = lambda text, route, role: ["agent_search_diagnostics"]
+    plane.resolve_principal = lambda event: SimpleNamespace(
+        principal_id="aiocqhttp:owner",
+        role=ROLE_OWNER,
+        restricted=False,
+    )
+    plane.context = SimpleNamespace()
+    event = SimpleNamespace(
+        unified_msg_origin="aiocqhttp:private:test",
+        message_obj=SimpleNamespace(message=[]),
+        get_extra=lambda key, default=None: default,
+    )
+
+    plan = plane.build_route_plan(
+        event,
+        "\u7528\u4e24\u53e5\u8bdd\u8bf4\u660e\u5355\u5143\u6d4b\u8bd5\u548c\u8fd0\u884c\u65e5\u5fd7\u7684\u533a\u522b\u3002",
+    )
+
+    assert plan is not None
+    assert plan.route == "fast"
+    assert plan.allowed_tools == []
+    assert plan.tool_required is False
+
+
+def test_exact_output_parser_preserves_actual_line_breaks() -> None:
+    """Exact-output prompts must retain text lines without provider rewriting."""
+    plugin = SemanticRouterPlugin.__new__(SemanticRouterPlugin)
+
+    single_line = plugin._extract_exact_output(
+        "\u53ea\u56de\u590d\uff1a\u5e76\u53d1\u7532-7F2"
+    )
+    canary_line = plugin._extract_canary_exact_reply(
+        "\u53ea\u56de\u590d APINEBULA_QQ_TEXT_OK\uff0c\u4e0d\u8981\u8c03\u7528\u4efb\u4f55\u5de5\u5177\u3002"
+    )
+    multi_line = plugin._extract_exact_output(
+        "\u4e25\u683c\u6309\u4ee5\u4e0b3\u884c\u56de\u7b54\uff0c\u4e0d\u8981\u589e\u52a0\u5176\u4ed6\u5185\u5bb9\uff1a\n"
+        "\u72b6\u6001\uff1a\u6b63\u5e38\n\u6a21\u5f0f\uff1a\u5728\u7ebf\u9a8c\u8bc1\n\u7ed3\u679c\uff1a\u901a\u8fc7"
+    )
+
+    assert single_line == "\u5e76\u53d1\u7532-7F2"
+    assert canary_line == "APINEBULA_QQ_TEXT_OK"
+    assert (
+        multi_line
+        == "\u72b6\u6001\uff1a\u6b63\u5e38\n\u6a21\u5f0f\uff1a\u5728\u7ebf\u9a8c\u8bc1\n\u7ed3\u679c\uff1a\u901a\u8fc7"
+    )
+    assert "\\\\n" not in multi_line
+
+
+@pytest.mark.parametrize(
+    "prompt",
+    [
+        "严格按以下格式回答，不要增加其他内容：\n状态：正常\n结果：通过",
+        "原样回复以下内容：\n状态：正常\n结果：通过",
+    ],
+)
+def test_exact_output_parser_accepts_multiline_contract_variants(prompt: str) -> None:
+    """Every supported multiline contract preserves its original line breaks."""
+    plugin = SemanticRouterPlugin.__new__(SemanticRouterPlugin)
+
+    result = plugin._extract_exact_output(prompt)
+
+    assert result == "状态：正常\n结果：通过"
+    assert result.count("\n") + 1 == 2
+    assert "\\n" not in result
+
+
+@pytest.mark.parametrize(
+    "prompt",
+    [
+        "\u53ea\u56de\u590d OTHER_TEXT\uff0c\u4e0d\u8981\u8c03\u7528\u4efb\u4f55\u5de5\u5177\u3002",
+        "\u53ea\u56de\u590d APINEBULA_QQ_TEXT_OK\uff0c\u4e0d\u8981\u8c03\u7528\u4efb\u4f55\u5de5\u5177",
+        "\u8bf7\u53ea\u56de\u590d APINEBULA_QQ_TEXT_OK\uff0c\u4e0d\u8981\u8c03\u7528\u4efb\u4f55\u5de5\u5177\u3002",
+    ],
+)
+def test_canary_exact_reply_contract_is_fixed_and_narrow(prompt: str) -> None:
+    """Only the dedicated internal Canary prompt can request exact delivery."""
+    plugin = SemanticRouterPlugin.__new__(SemanticRouterPlugin)
+
+    assert plugin._extract_canary_exact_reply(prompt) is None
+
+
+def test_exact_output_marker_pattern_strips_alphanumeric_test_labels() -> None:
+    """Test labels must not become part of the exact-output contract."""
+    labeled_prompt = "[CR-04A] \u53ea\u56de\u590d\uff1a\u72b6\u6001\uff1a\u6b63\u5e38"
+    assert (
+        TEST_MARKER_PREFIX_PATTERN.sub("", labeled_prompt).strip()
+        == "\u53ea\u56de\u590d\uff1a\u72b6\u6001\uff1a\u6b63\u5e38"
+    )
+
+
+def test_previous_visible_response_is_session_scoped() -> None:
+    """A prior reply is resolved only after a successful same-session commit."""
+    plugin = SemanticRouterPlugin.__new__(SemanticRouterPlugin)
+    plugin.context_state = {}
+    plugin.max_recent_messages = 8
+    plugin._schedule_context_save = lambda: None
+    extras = {}
+    delivered_event = SimpleNamespace(
+        unified_msg_origin="aiocqhttp:private:test",
+        event_correlation_id="event-before",
+        get_extra=lambda key, default=None: extras.get(key, default),
+    )
+    current_event = SimpleNamespace(
+        unified_msg_origin="aiocqhttp:private:test",
+        event_correlation_id="event-current",
+        get_extra=lambda key, default=None: default,
+    )
+    other_session_event = SimpleNamespace(
+        unified_msg_origin="aiocqhttp:private:other",
+        event_correlation_id="event-other",
+    )
+
+    plugin._record_visible_response(delivered_event, "\u72b6\u6001\uff1a\u6b63\u5e38")
+    current_event.get_extra = lambda key, default=None: (
+        plugin.context_state["visible_responses"][
+            plugin._visible_response_session_key(delivered_event)
+        ][0]["event_time"]
+        + 1.0
+        if key == "semantic_router_received_monotonic"
+        else default
+    )
+    resolved = plugin._resolve_previous_visible_response(current_event)
+
+    assert resolved is not None
+    assert resolved["text"] == "\u72b6\u6001\uff1a\u6b63\u5e38"
+    assert resolved["event_hash"]
+    assert plugin._resolve_previous_visible_response(other_session_event) is None
+
+
+def test_previous_visible_response_recognizes_answer_reference() -> None:
+    """The runtime resolver recognizes the common previous-answer wording."""
+    plugin = SemanticRouterPlugin.__new__(SemanticRouterPlugin)
+
+    assert plugin._references_previous_visible_response("把上一条回答压缩成一句话")
+
+
+@pytest.mark.asyncio
+async def test_sent_response_is_recorded_without_control_plane_enforcement() -> None:
+    """The previous-response ledger follows actual delivery, not route policy mode."""
+    plugin = SemanticRouterPlugin.__new__(SemanticRouterPlugin)
+    plugin.context_state = {}
+    plugin.max_recent_messages = 8
+    plugin._schedule_context_save = lambda: None
+    plugin.control_plane = SimpleNamespace(
+        enforce=False, release_route=lambda _event: None
+    )
+    extras: dict[str, object] = {}
+    result = SimpleNamespace(
+        chain=[SimpleNamespace()],
+        get_plain_text=lambda **_kwargs: "已提交的回复",
+    )
+    delivered_event = SimpleNamespace(
+        unified_msg_origin="aiocqhttp:private:test",
+        event_correlation_id="event-before",
+        _send_oper_count=1,
+        get_result=lambda: result,
+        get_extra=lambda key, default=None: extras.get(key, default),
+        set_extra=lambda key, value: extras.__setitem__(key, value),
+    )
+
+    await plugin.release_route_after_send(delivered_event)
+
+    assert extras["semantic_router_visible_response_recorded"] is True
+    assert plugin._resolve_previous_visible_response(
+        SimpleNamespace(
+            unified_msg_origin="aiocqhttp:private:test",
+            event_correlation_id="event-current",
+            get_extra=lambda key, default=None: (
+                float("inf") if key == "semantic_router_received_monotonic" else default
+            ),
+        )
+    ) == {
+        "text": "已提交的回复",
+        "event_hash": plugin.context_state["visible_responses"][
+            plugin._visible_response_session_key(delivered_event)
+        ][0]["event_hash"],
+    }
 
 
 def test_provider_failure_from_successful_fallback_opens_circuit() -> None:

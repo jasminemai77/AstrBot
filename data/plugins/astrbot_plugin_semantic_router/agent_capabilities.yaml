@@ -1,0 +1,141 @@
+version: 1
+capabilities:
+  agent_runtime_status:
+    risk: R0
+    read_only: true
+  agent_explain_last_decision:
+    risk: R1
+    read_only: true
+  agent_query_self_data:
+    risk: R1
+    read_only: true
+  agent_query_group_stats:
+    risk: R1
+    read_only: true
+  agent_search_diagnostics:
+    risk: R3
+    read_only: true
+  agent_job_start:
+    risk: R1
+    read_only: false
+    idempotent: false
+    timeout_seconds: 10
+    intents: [后台任务, 长任务, 异步执行]
+    examples: [把这个长任务放到后台执行]
+  agent_job_status:
+    risk: R1
+    read_only: true
+    idempotent: true
+    timeout_seconds: 5
+    intents: [任务状态, 任务进度]
+  agent_job_result:
+    risk: R1
+    read_only: true
+    idempotent: true
+    timeout_seconds: 5
+    intents: [任务结果, 查看结果]
+  agent_job_cancel:
+    risk: R2
+    read_only: false
+    idempotent: true
+    timeout_seconds: 5
+    intents: [取消任务, 停止任务]
+  mcp_anysearch_search:
+    category: search
+    risk: R0
+    read_only: true
+    idempotent: true
+    timeout_seconds: 15
+    fallback_group: realtime_search
+    intents: [AnySearch MCP fallback search]
+  mcp_anysearch_extract:
+    category: search
+    risk: R0
+    read_only: true
+    idempotent: true
+    timeout_seconds: 12
+    fallback_group: webpage_extract
+    intents: [AnySearch MCP fallback extraction]
+  get_group_member_alias:
+    risk: R1
+    read_only: true
+    idempotent: true
+    intents: [群内称呼, 昵称, 叫法]
+  set_group_member_alias:
+    risk: R2
+    read_only: false
+    idempotent: true
+    intents: [更改称呼, 改名字, 叫我]
+  bili_get_video_info:
+    category: video
+    risk: R0
+    read_only: true
+    idempotent: true
+    timeout_seconds: 15
+    fallback_group: bilibili_video
+    intents: [Bilibili 视频信息, BV 视频详情, 视频标题作者时长]
+    examples: [总结这个 BV 视频, 解析这个 B 站视频]
+  bili_get_video_summary:
+    category: video
+    risk: R0
+    read_only: true
+    idempotent: true
+    timeout_seconds: 20
+    execution_mode: job
+    cancellable: true
+    background_notify: true
+    resource_group: plugin
+    fallback_group: bilibili_video
+    intents: [Bilibili 视频总结, BV 内容概括, 视频讲了什么]
+    examples: [总结这个 BV 视频, 这个视频讲了什么]
+  read_workbook:
+    category: office
+    risk: R1
+    read_only: true
+    idempotent: true
+    resource_group: office
+    intents: [读取 Excel, 查看工作簿, 读取表格]
+  create_office_file:
+    category: office
+    risk: R2
+    read_only: false
+    idempotent: false
+    execution_mode: job
+    timeout_seconds: 120
+    cancellable: true
+    background_notify: true
+    resource_group: office
+    intents: [生成文档, 创建表格, 创建 Office 文件]
+  convert_to_pdf:
+    category: office
+    risk: R2
+    read_only: false
+    idempotent: true
+    execution_mode: job
+    timeout_seconds: 120
+    cancellable: true
+    background_notify: true
+    resource_group: office
+    intents: [转换为 PDF, 导出 PDF, 文档转 PDF]
+  convert_from_pdf:
+    category: office
+    risk: R2
+    read_only: false
+    idempotent: true
+    execution_mode: job
+    timeout_seconds: 120
+    cancellable: true
+    background_notify: true
+    resource_group: office
+    intents: [从 PDF 转换, PDF 转文档, PDF 转 Office]
+  get_daily_fortune:
+    category: fortune
+    risk: R1
+    read_only: false
+    idempotent: false
+    direct_send: true
+    timeout_seconds: 45
+    resource_group: plugin
+    evidence_requirements: [fortune_image]
+    intents: [今日运势, 运势, 今日运程, jrys]
+    examples: [亚托莉，今日运势, 看看我今天的运势]
