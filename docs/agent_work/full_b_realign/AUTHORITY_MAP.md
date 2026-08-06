@@ -51,3 +51,13 @@ removes RespondStage route reservation, commit, terminal writes, and ordinary
 `stop_event()` calls. `ToolLoopAgentRunner` still reads Route Plans for its
 upstream execution policy; that prohibited area is unchanged and remains B3
 follow-up work.
+
+## B2.4e.1 static boundary contract
+
+The complete outbound callsite inventory is recorded in
+`OUTBOUND_CALLSITE_INVENTORY.md`. The current implementation remains NO-GO for
+the L3 split: RespondStage still enters public `event.send()`, the ordinary
+marker still participates in USER_VISIBLE authorization, and
+`_global_outbound_action_checked` still bypasses nested transport checks. These
+items are migration targets only; this L2 slice did not change production
+authority.

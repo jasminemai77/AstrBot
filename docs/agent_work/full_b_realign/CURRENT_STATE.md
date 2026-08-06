@@ -138,3 +138,14 @@ tokens, endpoints, proxy settings, account identifiers, and raw configuration va
 - Independent review pending. Runtime, Canary execution, and real outbound
   remain unperformed.
 - B2.4b independent review: pending final read-only report.
+
+## B2.4e.1-L2 inventory status
+
+- Static inventory completed in `OUTBOUND_CALLSITE_INVENTORY.md`.
+- No production code, runtime behavior, Canary, live outbound, or other
+  Adapter was changed or executed in this slice.
+- Core USER_VISIBLE paths are classified; malformed adapter error response and
+  generic plugin `call_action` surfaces remain future fail-closed hazards.
+- Go decision for B2.4e.2: NO-GO until RespondStage has a distinct protected
+  pipeline reply endpoint, public `event.send()` remains controlled, and the
+  checked-flag bypass is removed from authorization.

@@ -79,3 +79,14 @@ Historical TODOs under `unified_semantic_routing_overhaul/` and
 
 - RespondStage, AstrMessageEvent, AgentRunner, ProviderManager, and FunctionToolManager changes.
 - Runtime launch, external outbound, Canary, gray release, remote push, and runtime-data cleanup.
+
+## B2.4e.1-L2 static inventory
+
+- [x] Verify `realign/full-b` baseline and clean worktree.
+- [x] Inventory core and plugin USER_VISIBLE outbound callsites.
+- [x] Classify callsites and document ordinary/public call graphs.
+- [x] Audit marker and checked-flag authority.
+- [x] Define the B2.4e.2 protected endpoint and migration contract.
+- [x] Define the B2.4e.2 acceptance test matrix.
+- [x] Complete independent read-only review: NO-GO for production changes.
+- [x] Commit the documentation-only inventory; stop and await B2.4e.2 approval.

@@ -33,4 +33,15 @@
 | B2.4b mixed logical send | `tests/unit/test_b24b_send_invocation.py::test_one_send_invocation_allows_all_legal_actions` | PASS (one event send, multiple OneBot actions) |
 | B2.4b fresh invocation | `tests/unit/test_b24b_send_invocation.py::test_marker_does_not_leak_to_second_invocation_or_direct_send` | PASS |
 
+## B2.4e.1 static inventory evidence
+
+| Scope | Evidence | Status |
+|---|---|---|
+| Core USER_VISIBLE callsites | `OUTBOUND_CALLSITE_INVENTORY.md` P-01 through P-14 | PASS (static) |
+| Plugin/direct callsites | Inventory plugin section and repository `rg` audit | PASS (static; controlled) |
+| Pipeline/public split | No protected internal endpoint exists at baseline | NO-GO for B2.4e.2 |
+| Same-task callback isolation | Existing marker is inherited in the public path | BLOCKED until L3 split |
+| Checked-flag authority | Nested transport/websocket bypass remains | BLOCKED until L3 split |
+| UNKNOWN fail-closed inventory | Generic plugin/action and malformed error surfaces remain hazards | BLOCKED until classified/denied |
+
 No runtime launch, live outbound, or Canary is permitted for B0/B1/B2.1 validation.
