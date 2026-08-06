@@ -1,0 +1,40 @@
+# Current State
+
+## Baseline
+
+| Item | Value |
+| --- | --- |
+| Implementation branch | `realign/full-b` |
+| Baseline commit | `4ef16e28650425d7ae78d9ec59a2ed2f181a8b99` |
+| Rollback tag | `rollback/pre-full-b-4ef16e2` |
+| Working tree at B0 entry | Clean (tracked files) |
+| Current implementation state | B0 documentation baseline in progress; no production code changed |
+
+## Sanitized operational manifest
+
+This manifest contains operational identity only. It intentionally excludes credentials,
+tokens, endpoints, proxy settings, account identifiers, and raw configuration values.
+
+| Category | Observed, non-secret fact |
+| --- | --- |
+| Router configuration | `data/config/astrbot_plugin_semantic_router_config.json` exists; only configuration keys may be inspected |
+| Provider configuration | Names/IDs are configuration-managed; record only logical IDs when a later sprint needs them |
+| Enabled plugins | Local plugin directories include semantic router, Iris Memory, Reply Card, and AnySearch among others |
+| MCP | Registered server name: `anysearch-readonly-fallback` |
+| Memory | SQLite-backed runtime stores include `data/layered_memory.db` |
+| Agent/job evidence | SQLite runtime stores include `agent_control.db`, `agent_evidence.db`, `agent_jobs.db`, and `conversation_events.db` |
+| Core data store | `data/data_v4.db` (including SQLite WAL/SHM sidecars at runtime) |
+| Feature flags | Router control-plane, canary, capability, search, mailbox, and related flags are config-managed; actual values are not copied here |
+| Platform adapter | Runtime-selected; no adapter identity is persisted in this manifest without a scoped test need |
+| Canary account | `[REDACTED — no real account identifier recorded]` |
+| Schema/version locations | `pyproject.toml`, `astrbot/__init__.py`, and runtime database schema metadata |
+| Required ignored runtime paths | `data/`, `artifacts/`, `.agents/`, `.pytest_tmp_concurrency/`, `.pytest-gate5b-stage-*/`, Router `__pycache__/` |
+
+## B0 acceptance status
+
+- Rollback reference: PASS.
+- Implementation branch base: PASS.
+- Sole current TODO source: PASS after this directory is committed.
+- Sanitized manifest: PASS after this directory is committed.
+- Production code change in B0: NONE.
+
