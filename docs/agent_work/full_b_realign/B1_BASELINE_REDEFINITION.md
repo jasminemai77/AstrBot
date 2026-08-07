@@ -1,6 +1,6 @@
 # B1 baseline redefinition (proposal)
 
-Status: `CANDIDATE_PENDING_REVIEW`
+Status: `ACTIVE_PASS`
 
 ## Legacy record
 
@@ -26,7 +26,7 @@ still awaits final EventBus ingress and special-path coverage.
 
 ## Gate B Lite V2
 
-`GATE_B_LITE_V2` is also `CANDIDATE_PENDING_REVIEW`. Its current manifest
+`GATE_B_LITE_V2` is `PASS_WITH_COMPATIBILITY_DEBT`. Its current manifest
 contains the existing 14-item Gate B Lite core, B1 V2 nodes, and B2
 authority/outbound nodes. It does not replace V1 until clean-worktree review
 and explicit activation are complete.
@@ -45,9 +45,9 @@ final B2.4j candidate rerun using the approved V2 manifests. Until then:
 
 ```text
 B1_LEGACY_42 = UNVERIFIABLE
-B1_STABLE_SUITE_V2 = CANDIDATE_PENDING_REVIEW
-GATE_B_LITE_V1 = BLOCKED_BY_LEGACY_PROVENANCE
-GATE_B_LITE_V2 = CANDIDATE_PENDING_REVIEW
-B2 = BLOCKED_PENDING_B2.4P_L2
+B1_STABLE_SUITE_V2 = ACTIVE_PASS
+GATE_B_LITE_V1 = SUPERSEDED_BY_V2
+GATE_B_LITE_V2 = PASS_WITH_COMPATIBILITY_DEBT
+B2 = COMPLETE
 B3 = NOT_STARTED
 ```

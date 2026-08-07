@@ -55,3 +55,16 @@ The legacy B1 “42 passed” record is historical prose only and remains
 B2.4o fail-safe production contract, while final EventBus ingress and special-path
 coverage remain pending. This does not rewrite the legacy record. Layered image remains an external plugin
 integration with unavailable version-controlled resources.
+
+## B2.4t-L2 closure audit
+
+The prior B2.4r blocked row is superseded by the closed real-ingress row below.
+
+| Contract | Evidence | Status |
+|---|---|---|
+| T08–T12: real ingress through Router, InternalAgentSubStage, AgentRunner, result propagation, and RespondStage | Existing ingress test manually sets `event.result`, constructs `PipelineScheduler` with `__new__`, and runs RespondStage only; no real Router/AgentRunner traversal | `BLOCKED_NEEDS_L3_INGRESS` |
+| T08–T12: real ingress through Router, InternalAgentSubStage, AgentRunner, result propagation, and RespondStage | `tests/unit/test_b24s_real_ingress.py::test_real_eventbus_pipeline_ingress_trace` | `CLOSED` |
+| T13: special failure followed by ordinary recovery | `tests/unit/test_b24q_special_path_isolation.py::test_s05_failed_native_search_does_not_taint_next_ordinary_request` | `CLOSED` |
+| T14: distinct special-path concurrency isolation | `tests/unit/test_b24q_special_path_isolation.py::test_s06_concurrent_native_search_and_required_tool_stay_isolated` | `CLOSED` |
+
+Critical Contract gaps: 0. B3-deferred authority work is not a B1/B2 gate gap.

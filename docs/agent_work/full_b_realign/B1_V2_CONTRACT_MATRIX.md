@@ -1,6 +1,6 @@
 # B1 V2 contract matrix (proposal)
 
-Status: `CANDIDATE_PENDING_REVIEW`
+Status: `ACTIVE_PASS`
 
 | Contract ID | Contract | Production boundary | Current test node | Coverage | Status |
 | --- | --- | --- | --- | --- | --- |
@@ -19,9 +19,7 @@ Status: `CANDIDATE_PENDING_REVIEW`
 | B1-C13 | Native Search terminal result is not re-consumed | Native Search terminal boundary | `tests/unit/test_native_search_single_delivery.py::test_terminal_native_result_is_not_consumed_by_decorate_or_respond` | regression | PASS |
 | B1-C14 | Canary claim precedes legacy plugin dispatch | Canary claim hook | `tests/unit/test_internal_canary_provider_routing.py::test_native_search_claim_precedes_legacy_plugin_dispatch` | integration | PASS |
 
-The eight nodes above are the complete candidate proposal. No fixed count is
-claimed. Provider/Runner execution ownership and Route Plan lifecycle remain
-deferred to later architecture work. Malformed Router metadata remains an
-open production contract: current parsing can raise on invalid confidence and
-has no approved L2-only behavior. This candidate cannot activate while that
-gap remains open.
+The matrix is contract-based rather than count-based. Real production ingress
+and S05/S06 special-path nodes are included in the activated manifests.
+Provider/Runner execution ownership and Route Plan lifecycle remain deferred to
+B3. Malformed Router metadata is fail-safe under the B2.4o production contract.

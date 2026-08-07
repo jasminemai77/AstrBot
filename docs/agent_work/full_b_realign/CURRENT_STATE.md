@@ -167,3 +167,20 @@ tokens, endpoints, proxy settings, account identifiers, and raw configuration va
 - B1 and Gate V2 remain candidates pending final EventBus ingress and special-path
   coverage; neither manifest is activated in this slice.
 - Current state: `B2 = BLOCKED_PENDING_B2.4P_L2`; `B3 = NOT_STARTED`.
+
+## B2.4r-L2 audit status
+
+- Special-path coverage is closed: S05 (failed Native Search followed by an ordinary request) and S06 (concurrent Native Search plus RequiredToolDispatcher) pass in isolation; no provider, tool, event, invocation, reply, or terminal state leaked between requests.
+- Full ingress remains blocked. `tests/unit/test_b24q_ingress_contract.py` manually calls `event.set_result(...)`, constructs `PipelineScheduler` with `__new__`, and runs only `RespondStage`. It does not instantiate or traverse a real Router path, `InternalAgentSubStage`, `AgentRunner`, or production result propagation.
+- Required contracts T08–T12 therefore remain `BLOCKED_NEEDS_L3_INGRESS`.
+- No production files changed; no manifest activation, commit, push, runtime, Canary, or real outbound execution is authorized from this blocked state.
+- Status: `B1_STABLE_SUITE_V2 = CANDIDATE_PENDING_REVIEW`; `GATE_B_LITE_V2 = CANDIDATE_PENDING_REVIEW`; `B2 = BLOCKED_NEEDS_L3_INGRESS`; `B3 = NOT_STARTED`.
+
+## B2.4t-L2 final activation status
+
+- The historical B2.4r blocked assessment is superseded by the accepted real-ingress evidence in `tests/unit/test_b24s_real_ingress.py::test_real_eventbus_pipeline_ingress_trace`.
+- The test traverses Platform.commit_event, EventBus.dispatch, the real semantic-router handler, initialized PipelineScheduler, ProcessStage, InternalAgentSubStage, AgentRunner, production event.result propagation, RespondStage, PipelineReplyDispatcher, and one final send.
+- S05 and S06 special-path contracts are closed; critical Contract gaps: 0.
+- B1 V2 and Gate B Lite V2 include the real-ingress node and validate as exact unions with missing=0 and extra=0.
+- No production files changed. Runtime Canary, live outbound, cross-adapter hardware, and layered-image external integration remain not run by design.
+- Final status: `B1_LEGACY_42 = UNVERIFIABLE_FROZEN`; `B1_STABLE_SUITE_V2 = ACTIVE_PASS`; `GATE_B_LITE_V1 = SUPERSEDED_BY_V2`; `GATE_B_LITE_V2 = PASS_WITH_COMPATIBILITY_DEBT`; `B2 = COMPLETE`; `B3 = NOT_STARTED`.
