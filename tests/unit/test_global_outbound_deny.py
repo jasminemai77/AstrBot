@@ -255,10 +255,10 @@ async def test_raw_reverse_websocket_send_cannot_bypass_global_deny(
 
 
 @pytest.mark.asyncio
-async def test_raw_reverse_websocket_send_preserves_normal_mode(
+async def test_reverse_websocket_protocol_frame_bypasses_user_visible_guard(
     monkeypatch, caplog
 ) -> None:
-    """Test that a bound final write remains transparent in normal mode."""
+    """Protocol acknowledgements use the raw socket without Action policy."""
     monkeypatch.setenv(GLOBAL_OUTBOUND_DENY_ENV, "0")
     monkeypatch.setattr(
         "astrbot.core.platform.sources.aiocqhttp.aiocqhttp_platform_adapter.get_agent_outbound_audit_hashes",
@@ -278,11 +278,38 @@ async def test_raw_reverse_websocket_send_preserves_normal_mode(
     )
     adapter._bot._wsr_api_clients["current"] = raw_websocket
     socket = adapter._bot._wsr_api_clients["current"]
-    payload = '{"action":"send_msg","params":{}}'
+    payload = '{"echo":{"seq":1},"status":"ok","retcode":0}'
 
     with caplog.at_level(logging.INFO):
         await socket.send(payload)
 
     raw_websocket.send.assert_awaited_once_with(payload)
-    assert adapter.global_outbound_deny_policy.snapshot().network_send_call_count == 1
-    assert "platform_send_attempted=true" in caplog.text
+    assert adapter.global_outbound_deny_policy.snapshot().network_send_call_count == 0
+    assert "platform_send_attempted=true" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_reverse_websocket_binary_action_frame_cannot_bypass_guard(
+    monkeypatch,
+) -> None:
+    """Binary JSON Action frames are rejected before raw socket I/O."""
+    monkeypatch.setenv(GLOBAL_OUTBOUND_DENY_ENV, "0")
+    raw_websocket = AsyncMock()
+    raw_websocket.send = AsyncMock()
+    raw_websocket.close = AsyncMock()
+    adapter = AiocqhttpAdapter(
+        {
+            "id": "test-aiocqhttp",
+            "ws_reverse_host": "127.0.0.1",
+            "ws_reverse_port": 6199,
+        },
+        {},
+        asyncio.Queue(),
+    )
+    adapter._bot._wsr_api_clients["current"] = raw_websocket
+
+    with pytest.raises(GlobalOutboundDeniedError):
+        await adapter._bot._wsr_api_clients["current"].send(
+            b'{"action":"send_msg","params":{}}'
+        )
+    raw_websocket.send.assert_not_awaited()

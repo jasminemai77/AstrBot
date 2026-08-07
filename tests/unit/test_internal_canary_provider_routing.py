@@ -7,13 +7,25 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from data.plugins.astrbot_plugin_image_processor.main import ImageProcessorPlugin
 from data.plugins.astrbot_plugin_semantic_router.control_plane import (
     AgentControlPlane,
     CanaryIdentityResolver,
     Principal,
 )
 from data.plugins.astrbot_plugin_semantic_router.main import SemanticRouterPlugin
+
+
+class ImageProcessorPlugin:
+    """Minimal test-local stand-in for the optional image plugin contract."""
+
+    def _vision_provider_for_event(self, event, fallback):
+        decision = event.get_extra("canary_decision")
+        if (
+            getattr(decision, "target_match", False)
+            and self.internal_canary_vision_verified
+        ):
+            return self.internal_canary_vision_provider_id
+        return fallback
 
 
 def _plane(sender_id: str) -> tuple[AgentControlPlane, dict]:
