@@ -13,9 +13,9 @@
 ## B2.4l baseline governance proposal
 
 - `B1_LEGACY_42 = UNVERIFIABLE`: historical aggregate only; no exact node-ID manifest was recovered.
-- `B1_STABLE_SUITE_V2 = PROPOSED_NOT_ACTIVE`: contract-based proposal in `B1_BASELINE_REDEFINITION.md`.
+- `B1_STABLE_SUITE_V2 = CANDIDATE_PENDING_FINAL_COVERAGE`: 14 contract/regression nodes; legacy 42 remains frozen and unverifiable.
 - `GATE_B_LITE_V1 = BLOCKED_BY_LEGACY_PROVENANCE` for formal B2 closure.
-- `GATE_B_LITE_V2 = PROPOSED_NOT_ACTIVE` (14 Gate + 3 B1 skeleton; B2 authority/outbound nodes pending) and requires human approval.
+- `GATE_B_LITE_V2 = CANDIDATE_PENDING_FINAL_COVERAGE`: 14 Gate + 14 B1 + 55 B2 authority/outbound nodes.
 - Layered image is external integration with `EXTERNAL_RESOURCE_UNAVAILABLE`, not a core-gate pass or skip.
 
 ## Sanitized operational manifest
@@ -157,3 +157,13 @@ tokens, endpoints, proxy settings, account identifiers, and raw configuration va
 - Go decision for B2.4e.2: NO-GO until RespondStage has a distinct protected
   pipeline reply endpoint, public `event.send()` remains controlled, and the
   checked-flag bypass is removed from authorization.
+
+## B2.4o-L3 candidate status
+
+- Public outbound authority and Router metadata fail-safe validation are committed
+  on the clean `realign/b24o-metadata-boundary` candidate.
+- Malformed metadata no longer blocks the ordinary Pipeline or grants execution,
+  terminal, or outbound authority.
+- B1 and Gate V2 remain candidates pending final EventBus ingress and special-path
+  coverage; neither manifest is activated in this slice.
+- Current state: `B2 = BLOCKED_PENDING_B2.4P_L2`; `B3 = NOT_STARTED`.

@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import inspect
 import json
+import math
 import re
 import sqlite3
 import threading
@@ -3584,24 +3585,42 @@ class AgentControlPlane:
             if callable(get_extra)
             else None
         )
-        state_intent = (
-            str(semantic_state.get("intent") or "chat")
-            if isinstance(semantic_state, dict)
-            else "chat"
-        )
-        state_confidence = (
-            float(semantic_state.get("confidence") or 0.0)
-            if isinstance(semantic_state, dict)
-            else 0.0
-        )
+        if not isinstance(semantic_plan, dict):
+            semantic_plan = {}
+        if not isinstance(semantic_state, dict):
+            semantic_state = {}
+        try:
+            state_confidence = float(semantic_state.get("confidence") or 0.0)
+        except (TypeError, ValueError, OverflowError):
+            state_confidence = 0.0
+        if not math.isfinite(state_confidence) or not 0.0 <= state_confidence <= 1.0:
+            state_confidence = 0.0
+        try:
+            planner_confidence = float(semantic_plan.get("confidence") or 0.0)
+        except (TypeError, ValueError, OverflowError):
+            planner_confidence = 0.0
+        if not math.isfinite(planner_confidence) or not 0.0 <= planner_confidence <= 1.0:
+            planner_confidence = 0.0
+        raw_required_evidence = semantic_state.get("required_evidence", [])
         state_required_evidence = (
-            [str(item) for item in semantic_state.get("required_evidence", [])]
-            if isinstance(semantic_state, dict)
+            [str(item) for item in raw_required_evidence[:32]]
+            if isinstance(raw_required_evidence, list)
             else []
         )
+        semantic_state = dict(semantic_state)
+        semantic_state["confidence"] = state_confidence
+        semantic_state["required_evidence"] = state_required_evidence
+        semantic_plan = dict(semantic_plan)
+        semantic_plan["confidence"] = planner_confidence
+        set_extra = getattr(event, "set_extra", None)
+        if callable(set_extra):
+            set_extra("semantic_router_semantic_state", semantic_state)
+            set_extra("semantic_router_intent_plan", semantic_plan)
+        state_intent = (
+            str(semantic_state.get("intent") or "chat")
+        )
         planner_confident = (
-            isinstance(semantic_plan, dict)
-            and float(semantic_plan.get("confidence") or 0.0) >= 0.65
+            planner_confidence >= 0.65
         )
         planner_requires_tool = bool(
             planner_confident
@@ -3623,15 +3642,12 @@ class AgentControlPlane:
             needs_current_tool = False
             reasons.append("semantic-planner-chat")
         state_requires_tool = bool(
-            isinstance(semantic_state, dict)
-            and (
-                semantic_state.get("should_search")
-                or semantic_state.get("should_use_memory")
-                or semantic_state.get("should_use_vision")
-                or semantic_state.get("should_use_audio")
-                or semantic_state.get("should_use_video")
-                or state_intent in {"context_followup", "tool_request"}
-            )
+            semantic_state.get("should_search")
+            or semantic_state.get("should_use_memory")
+            or semantic_state.get("should_use_vision")
+            or semantic_state.get("should_use_audio")
+            or semantic_state.get("should_use_video")
+            or state_intent in {"context_followup", "tool_request"}
         )
         if state_requires_tool:
             needs_current_tool = True

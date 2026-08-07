@@ -86,3 +86,54 @@ async def test_metadata_route_has_no_execution_lifecycle() -> None:
         "native_search_veto": False,
         "risk_level": 0.0,
     }
+
+
+@pytest.mark.asyncio
+async def test_metadata_only_route_does_not_create_provider_execution_state() -> None:
+    """B1 metadata must not grant provider, tool, or terminal authority."""
+    extras: dict[str, object] = {}
+    event = SimpleNamespace(
+        unified_msg_origin="test:private:metadata-only",
+        get_extra=lambda key, default=None: extras.get(key, default),
+        set_extra=lambda key, value: extras.__setitem__(key, value),
+    )
+    plane = AgentControlPlane.__new__(AgentControlPlane)
+    plane.router_execution_takeover_enabled = False
+    plane.store = SimpleNamespace(audit_decision=MagicMock())
+    plane.build_route_plan = MagicMock(
+        return_value=SimpleNamespace(
+            intent=None,
+            route_kind="TEXT",
+            model_tier="STANDARD",
+            provider_id="provider",
+            allowed_tools=["browser_search"],
+            selected_tool="",
+            semantic_confidence=0.5,
+            principal=SimpleNamespace(principal_id="user"),
+        )
+    )
+
+    result = await plane.apply_route(event, "hello")
+
+    assert result is not None
+    assert "agent_execution_policy" not in extras
+    assert "route_execution_plan" not in extras
+    assert "agent_control_tool_plan" not in extras
+    assert extras["semantic_router_metadata"]["preferred_provider_id"] == "provider"
+
+
+@pytest.mark.asyncio
+async def test_disabled_router_with_no_route_keeps_event_unclaimed() -> None:
+    """No Router classification must leave an ordinary event untouched."""
+    extras: dict[str, object] = {}
+    event = SimpleNamespace(
+        unified_msg_origin="test:private:no-route",
+        get_extra=lambda key, default=None: extras.get(key, default),
+        set_extra=lambda key, value: extras.__setitem__(key, value),
+    )
+    plane = AgentControlPlane.__new__(AgentControlPlane)
+    plane.router_execution_takeover_enabled = False
+    plane.build_route_plan = MagicMock(return_value=None)
+
+    assert await plane.apply_route(event, "ordinary") is None
+    assert extras == {}

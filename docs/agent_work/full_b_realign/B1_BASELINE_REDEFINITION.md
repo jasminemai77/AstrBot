@@ -1,6 +1,6 @@
 # B1 baseline redefinition (proposal)
 
-Status: `PROPOSED_NOT_ACTIVE`
+Status: `CANDIDATE_PENDING_REVIEW`
 
 ## Legacy record
 
@@ -18,17 +18,18 @@ must map to a contract in `B1_V2_CONTRACT_MATRIX.md`. The suite must never be
 expanded or reduced to reach a target count. External plugin integration is
 explicitly outside this core manifest.
 
-Current proposal contains only directly verified B1 coverage. Missing
-contracts remain recorded as `B1_V2_COVERAGE_GAP`; they are not silently
-removed and must be covered by a later approved test change.
+Current candidate contains 14 directly verified ordinary-path, Pipeline ingress,
+and selected special-path boundaries. Provider/Runner execution ownership and
+Route Plan lifecycle remain deferred to later architecture work. Malformed
+Router metadata is covered by the B2.4o fail-safe production slice; activation
+still awaits final EventBus ingress and special-path coverage.
 
 ## Gate B Lite V2
 
-`GATE_B_LITE_V2` is also `PROPOSED_NOT_ACTIVE`. Its current manifest is an
-explicit skeleton containing the existing 14-item Gate B Lite core and the
-three approved B1 V2 nodes. B2 authority/outbound nodes remain pending the
-approved B2.4j candidate and must be added before activation. It does not
-replace V1, and no V2 proposal is evidence that B2 is complete.
+`GATE_B_LITE_V2` is also `CANDIDATE_PENDING_REVIEW`. Its current manifest
+contains the existing 14-item Gate B Lite core, B1 V2 nodes, and B2
+authority/outbound nodes. It does not replace V1 until clean-worktree review
+and explicit activation are complete.
 
 ## External integration
 
@@ -44,9 +45,9 @@ final B2.4j candidate rerun using the approved V2 manifests. Until then:
 
 ```text
 B1_LEGACY_42 = UNVERIFIABLE
-B1_STABLE_SUITE_V2 = PROPOSED_NOT_ACTIVE
+B1_STABLE_SUITE_V2 = CANDIDATE_PENDING_REVIEW
 GATE_B_LITE_V1 = BLOCKED_BY_LEGACY_PROVENANCE
-GATE_B_LITE_V2 = PROPOSED_NOT_ACTIVE
-B2 = BLOCKED_PENDING_BASELINE_APPROVAL_AND_B2.4J_COMMIT
+GATE_B_LITE_V2 = CANDIDATE_PENDING_REVIEW
+B2 = BLOCKED_PENDING_B2.4P_L2
 B3 = NOT_STARTED
 ```

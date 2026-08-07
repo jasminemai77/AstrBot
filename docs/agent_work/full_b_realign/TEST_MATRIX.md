@@ -42,15 +42,16 @@
 | Pipeline/public split | No protected internal endpoint exists at baseline | NO-GO for B2.4e.2 |
 | Same-task callback isolation | Existing marker is inherited in the public path | BLOCKED until L3 split |
 | Checked-flag authority | Nested transport/websocket bypass remains | BLOCKED until L3 split |
-| UNKNOWN fail-closed inventory | Generic plugin/action and malformed error surfaces remain hazards | BLOCKED until classified/denied |
+| UNKNOWN fail-closed inventory | Generic plugin/action surfaces remain future hazards outside this slice | BLOCKED until classified/denied |
 
 No runtime launch, live outbound, or Canary is permitted for B0/B1/B2.1 validation.
 
 ## B2.4l proposal status
 
-The legacy B1 “42 passed” record is historical prose only and is marked
-`UNVERIFIABLE`. The proposed contract-based V2 suite is listed in
+The legacy B1 “42 passed” record is historical prose only and remains
+`UNVERIFIABLE`. The candidate contract-based V2 suite is listed in
 `tests/manifests/b1_stable_suite_v2.txt` and mapped in
-`B1_V2_CONTRACT_MATRIX.md`; it is `PROPOSED_NOT_ACTIVE` and does not replace
-the legacy record until approved. Layered image remains an external plugin
+`B1_V2_CONTRACT_MATRIX.md`; malformed Router metadata is now covered by the
+B2.4o fail-safe production contract, while final EventBus ingress and special-path
+coverage remain pending. This does not rewrite the legacy record. Layered image remains an external plugin
 integration with unavailable version-controlled resources.

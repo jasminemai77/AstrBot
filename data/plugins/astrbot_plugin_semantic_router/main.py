@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import math
 import os
 import re
 import time
@@ -3040,10 +3041,18 @@ class SemanticRouterPlugin(Star):
                     ):
                         if key in semantic_plan and semantic_plan.get(key):
                             enriched[key] = semantic_plan[key]
-                    enriched["confidence"] = max(
-                        float(enriched.get("confidence") or 0.0),
-                        float(semantic_plan.get("confidence") or 0.0),
-                    )
+                    confidence_values = []
+                    for raw_confidence in (
+                        enriched.get("confidence"),
+                        semantic_plan.get("confidence"),
+                    ):
+                        try:
+                            parsed_confidence = float(raw_confidence or 0.0)
+                        except (TypeError, ValueError, OverflowError):
+                            parsed_confidence = 0.0
+                        if math.isfinite(parsed_confidence) and 0.0 <= parsed_confidence <= 1.0:
+                            confidence_values.append(parsed_confidence)
+                    enriched["confidence"] = max(confidence_values, default=0.0)
                     enriched["needs_planner"] = True
                     event.set_extra("semantic_router_semantic_state", enriched)
                 if semantic_plan.get("needs_memory"):
@@ -5871,11 +5880,17 @@ class SemanticRouterPlugin(Star):
 
         semantic_state = event.get_extra("semantic_router_semantic_state", None)
         if isinstance(semantic_state, dict):
+            try:
+                semantic_confidence = float(semantic_state.get("confidence") or 0.0)
+            except (TypeError, ValueError, OverflowError):
+                semantic_confidence = 0.0
+            if not math.isfinite(semantic_confidence) or not 0.0 <= semantic_confidence <= 1.0:
+                semantic_confidence = 0.0
             lines.append("Current semantic state (planner evidence):")
             lines.append(f"- intent: {semantic_state.get('intent', 'chat')}")
             lines.append(f"- goal: {semantic_state.get('goal', 'conversation')}")
             lines.append(
-                f"- confidence: {float(semantic_state.get('confidence') or 0.0):.2f}"
+                f"- confidence: {semantic_confidence:.2f}"
             )
             lines.append(
                 "- required_evidence: "
@@ -7319,7 +7334,12 @@ class SemanticRouterPlugin(Star):
                 "mixed",
             }:
                 intent = "chat"
-            confidence = max(0.0, min(1.0, float(data.get("confidence") or 0.0)))
+            try:
+                confidence = float(data.get("confidence") or 0.0)
+            except (TypeError, ValueError, OverflowError):
+                confidence = 0.0
+            if not math.isfinite(confidence) or not 0.0 <= confidence <= 1.0:
+                confidence = 0.0
             entities = data.get("entities")
             if not isinstance(entities, dict):
                 entities = {}
